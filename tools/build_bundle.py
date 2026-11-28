@@ -22,6 +22,7 @@ MODULES = [
     ("ScriptEditor", SRC / "features" / "ScriptEditor.luau"),
     ("Theme", SRC / "ui" / "Theme.luau"),
     ("MarkdownRenderer", SRC / "ui" / "MarkdownRenderer.luau"),
+    ("WindUIAdapter", SRC / "ui" / "WindUIAdapter.luau"),
     ("UIController", SRC / "ui" / "UIController.luau"),
 ]
 

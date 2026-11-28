@@ -14,6 +14,7 @@ local MODULE_PATHS: { [string]: string } = {
 	ScriptEditor = "src/features/ScriptEditor.luau",
 	Theme = "src/ui/Theme.luau",
 	MarkdownRenderer = "src/ui/MarkdownRenderer.luau",
+	WindUIAdapter = "src/ui/WindUIAdapter.luau",
 	UIController = "src/ui/UIController.luau",
 }
 
@@ -151,6 +152,7 @@ local function bootstrap(options: LoaderOptions?)
 	local ScriptEditor = loadMod("ScriptEditor")
 	local Theme = loadMod("Theme")
 	local MarkdownRenderer = loadMod("MarkdownRenderer")
+	local WindUIAdapter = loadMod("WindUIAdapter")
 	local UIController = loadMod("UIController")
 
 	local compat = CompatibilityLayer.new(if options then options.customEnv else nil)
@@ -175,6 +177,7 @@ local function bootstrap(options: LoaderOptions?)
 		editor = editor,
 		theme = theme,
 		markdown = markdown,
+		windUIAdapter = WindUIAdapter,
 	})
 
 	local handle: any = nil

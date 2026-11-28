@@ -12,6 +12,7 @@ local Explorer = require("../src/features/Explorer")
 local ScriptEditor = require("../src/features/ScriptEditor")
 local Theme = require("../src/ui/Theme")
 local MarkdownRenderer = require("../src/ui/MarkdownRenderer")
+local WindUIAdapter = require("../src/ui/WindUIAdapter")
 local UIController = require("../src/ui/UIController")
 local Entry = require("../src")
 
@@ -418,6 +419,7 @@ test("UIController + init.luau bootstrap mounts cleanly on Desktop and Mobile an
 			ScriptEditor = function() return ScriptEditor end,
 			Theme = function() return Theme end,
 			MarkdownRenderer = function() return MarkdownRenderer end,
+			WindUIAdapter = function() return WindUIAdapter end,
 			UIController = function() return UIController end,
 		},
 		customEnv = mockMobile.env,
@@ -432,6 +434,103 @@ test("UIController + init.luau bootstrap mounts cleanly on Desktop and Mobile an
 	assertTrue(handle.UI._collapsed, "window collapsed")
 	handle.Destroy()
 	assertEq(#mockMobile.huiContainer:GetChildren(), 0, "ScreenGui destroyed cleanly on teardown")
+end)
+
+test("UIController integrates official WindUI API (Window, Tabs, Elements, Dialog, Notify, Destroy)", function()
+	local mock = RobloxMock.BuildEnvironment("full_unc")
+	local createdTabs = {}
+	local selectedIdx = nil
+	local notifications = {}
+	local dialogs = {}
+	local destroyed = false
+	local tagTitle = nil
+
+	local function makeContainer(containerFrame)
+		local obj = {}
+		function obj:Section(cfg) return {} end
+		function obj:Space() return {} end
+		function obj:Divider() return {} end
+		function obj:Button(cfg) return { SetTitle = function() end } end
+		function obj:Toggle(cfg) return { Set = function() end } end
+		function obj:Slider(cfg) return {} end
+		function obj:Input(cfg) return { Set = function() end } end
+		function obj:Dropdown(cfg)
+			return { Refresh = function() end, Select = function() end }
+		end
+		function obj:Paragraph(cfg)
+			local p = { Title = cfg.Title, Desc = cfg.Desc }
+			function p:SetTitle(t) self.Title = t end
+			function p:SetDesc(d) self.Desc = d end
+			return p
+		end
+		function obj:Group()
+			return makeContainer(containerFrame)
+		end
+		return obj
+	end
+
+	local mockWindUI = {}
+	function mockWindUI:Notify(cfg)
+		table.insert(notifications, cfg)
+	end
+	function mockWindUI:CreateWindow(cfg)
+		assertEq(cfg.Theme, "Dark", "uses WindUI Dark theme")
+		local win = {}
+		function win:Tag(tcfg)
+			tagTitle = tcfg.Title
+			return { SetTitle = function(_, t) tagTitle = t end }
+		end
+		function win:Tab(tcfg)
+			local tabFrame = mock.createInstance("ScrollingFrame", "TabContainer_" .. tcfg.Title)
+			local tab = makeContainer(tabFrame)
+			tab.Index = #createdTabs + 1
+			tab.Title = tcfg.Title
+			tab.UIElements = { ContainerFrame = tabFrame }
+			table.insert(createdTabs, tab)
+			return tab
+		end
+		function win:SelectTab(idx)
+			selectedIdx = idx
+		end
+		function win:Dialog(dcfg)
+			table.insert(dialogs, dcfg)
+		end
+		function win:Toggle() end
+		function win:Destroy()
+			destroyed = true
+		end
+		return win
+	end
+
+	mock.env.WindUI = mockWindUI
+	local handle = Entry.bootstrap({
+		preloaded = {
+			CompatibilityLayer = function() return CompatibilityLayer end,
+			SettingsManager = function() return SettingsManager end,
+			HistoryManager = function() return HistoryManager end,
+			GeminiClient = function() return GeminiClient end,
+			ContextAnalyzer = function() return ContextAnalyzer end,
+			CodeGenerator = function() return CodeGenerator end,
+			Explorer = function() return Explorer end,
+			ScriptEditor = function() return ScriptEditor end,
+			Theme = function() return Theme end,
+			MarkdownRenderer = function() return MarkdownRenderer end,
+			WindUIAdapter = function() return WindUIAdapter end,
+			UIController = function() return UIController end,
+		},
+		customEnv = mock.env,
+	})
+
+	assertTrue(handle.UI._usingWindUI, "activated official WindUI mode")
+	assertEq(#createdTabs, 4, "created 4 WindUI tabs")
+	assertEq(selectedIdx, 1, "selected initial AI Chat tab by integer index")
+	assertTrue(#notifications >= 1, "triggered WindUI:Notify")
+	handle.UI:SwitchTab("Settings")
+	assertEq(selectedIdx, 4, "SwitchTab calls Window:SelectTab with tab Index")
+	handle.Settings:Set("model", "gemini-4-hydrogen")
+	assertEq(tagTitle, "gemini-4-hydrogen", "updated WindUI header Tag reactively")
+	handle.Destroy()
+	assertTrue(destroyed, "called Window:Destroy cleanly")
 end)
 
 print(string.format("\nTest Summary: %d passed, %d failed", passed, failed))

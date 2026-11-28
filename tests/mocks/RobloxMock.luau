@@ -441,12 +441,24 @@ function RobloxMock.BuildEnvironment(profile: "full_unc" | "legacy" | "restricte
 				return inst
 			end,
 		},
-		UDim2 = { new = createUDim2 },
+		UDim2 = {
+			new = createUDim2,
+			fromOffset = function(x, y)
+				return createUDim2(0, x, 0, y)
+			end,
+		},
 		UDim = { new = createUDim },
 		Vector2 = { new = createVector2 },
 		Vector3 = { new = createVector3 },
 		Color3 = {
 			fromRGB = function(r, g, b)
+				return createColor3(r / 255, g / 255, b / 255)
+			end,
+			fromHex = function(hex)
+				local clean = string.gsub(hex, "^#", "")
+				local r = tonumber(string.sub(clean, 1, 2), 16) or 0
+				local g = tonumber(string.sub(clean, 3, 4), 16) or 0
+				local b = tonumber(string.sub(clean, 5, 6), 16) or 0
 				return createColor3(r / 255, g / 255, b / 255)
 			end,
 			new = createColor3,

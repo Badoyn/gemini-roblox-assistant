@@ -1,14 +1,13 @@
 --!strict
--- Theme: Unslopped graphite IDE design system.
--- Strict 4px spacing grid, 1 neutral ramp, 1 cobalt accent, quiet hairlines, nested radii,
--- and responsive Desktop/Mobile proportions.
+-- Theme: WindUI Dark color tokens (#101010 / #18181b / #2A2A2C / #0091FF / #33C759),
+-- 4px grid spacing, rounded WindUI proportions, Tween animations, and UI element factories.
 
 export type LayoutProfile = {
 	isMobile: boolean,
 	windowWidth: number,
 	windowHeight: number,
+	sidebarWidth: number,
 	headerHeight: number,
-	tabBarHeight: number,
 	rowHeight: number,
 	buttonHeight: number,
 	fontSize: number,
@@ -85,26 +84,26 @@ export type ScrollProps = {
 local Theme = {}
 Theme.__index = Theme
 
--- Graphite dark neutral ramp (unslop tokens) + restrained semantic & cobalt accent
+-- Exact WindUI Dark Theme palette (Footagesus/WindUI src/themes/Init.lua)
 Theme.Palette = {
-	deepest = { 15, 15, 17 },      -- #0f0f11 (code & recessed canvas)
-	bg = { 20, 20, 22 },           -- #141416 (window background)
-	surface = { 25, 25, 28 },      -- #19191c (cards & panes)
-	elevated = { 34, 34, 38 },     -- #222226 (raised controls & inputs)
-	hover = { 43, 43, 48 },        -- #2b2b30 (hover & secondary row)
-	border = { 48, 48, 54 },       -- #303036 (quiet 1px hairline)
-	text = { 237, 237, 239 },      -- #ededef (primary text)
-	textMuted = { 161, 161, 168 }, -- #a1a1a8 (secondary text)
-	textDim = { 122, 122, 130 },   -- #7a7a82 (meta & gutter numbers)
-	primaryFill = { 237, 237, 239 }, -- #ededef (high-contrast primary action on dark)
-	primaryText = { 20, 20, 22 },  -- #141416 (dark text on primaryFill)
-	accent = { 59, 130, 246 },     -- #3b82f6 (cobalt selection/focus indicator)
-	success = { 76, 195, 138 },    -- #4cc38a (positive semantic)
-	warning = { 217, 155, 38 },    -- #d99b26 (caution semantic)
-	danger = { 229, 72, 77 },      -- #e5484d (destructive/error semantic)
-	codeBg = { 15, 15, 17 },       -- #0f0f11
-	userBubble = { 34, 34, 38 },   -- #222226 (neutral surface step, no blue wash)
-	aiBubble = { 25, 25, 28 },     -- #19191c
+	deepest = { 16, 16, 16 },        -- #101010 (WindUI Background)
+	bg = { 16, 16, 16 },             -- #101010
+	surface = { 24, 24, 27 },        -- #18181b (WindUI Accent / Sidebar)
+	elevated = { 42, 42, 44 },       -- #2A2A2C (WindUI ElementBackground)
+	hover = { 56, 56, 62 },          -- #38383e
+	border = { 70, 70, 78 },         -- subtle white/neutral outline
+	text = { 255, 255, 255 },        -- #FFFFFF
+	textMuted = { 161, 161, 170 },   -- #a1a1aa (WindUI Icon/Secondary)
+	textDim = { 144, 143, 149 },     -- #908F95 (WindUI SliderIcon/Meta)
+	primaryFill = { 0, 145, 255 },   -- #0091FF (WindUI Primary)
+	primaryText = { 255, 255, 255 }, -- #FFFFFF
+	accent = { 0, 145, 255 },        -- #0091FF
+	success = { 51, 199, 89 },       -- #33C759 (WindUI Toggle)
+	warning = { 236, 162, 1 },       -- #ECA201
+	danger = { 239, 79, 29 },        -- #EF4F1D
+	codeBg = { 16, 16, 16 },         -- #101010
+	userBubble = { 42, 42, 44 },     -- #2A2A2C
+	aiBubble = { 24, 24, 27 },       -- #18181b
 }
 
 function Theme.new(compat: any)
@@ -125,7 +124,6 @@ function Theme:Color(key: string): any
 	return self._Color3.fromRGB(rgb[1], rgb[2], rgb[3])
 end
 
--- Snap integer values cleanly to 4px grid
 local function snap4(n: number): number
 	return math.floor((n + 2) / 4) * 4
 end
@@ -133,18 +131,18 @@ end
 function Theme:GetLayoutProfile(viewportX: number, viewportY: number, touchEnabled: boolean, uiScale: number?): LayoutProfile
 	local scale = uiScale or 1.0
 	local isMobile = (viewportX < 760) or (touchEnabled and viewportX < 920)
-	local rawW = if isMobile then math.clamp(viewportX * 0.84, 280, 460) else math.min(660 * scale, viewportX * 0.68)
-	local rawH = if isMobile then math.clamp(viewportY * 0.72, 320, 460) else math.min(452 * scale, viewportY * 0.70)
+	local rawW = if isMobile then math.clamp(viewportX * 0.88, 300, 480) else math.min(640 * scale, viewportX * 0.68)
+	local rawH = if isMobile then math.clamp(viewportY * 0.72, 320, 440) else math.min(440 * scale, viewportY * 0.70)
 
 	return {
 		isMobile = isMobile,
 		windowWidth = snap4(rawW),
 		windowHeight = snap4(rawH),
-		headerHeight = if isMobile then 40 else 36,
-		tabBarHeight = if isMobile then 36 else 32,
+		sidebarWidth = if isMobile then 104 else 148,
+		headerHeight = 40,
 		rowHeight = if isMobile then 32 else 28,
 		buttonHeight = if isMobile then 32 else 28,
-		fontSize = if isMobile then 13 else 13,
+		fontSize = 13,
 		smallFontSize = 12,
 		codeFontSize = 12,
 		padding = 8,
@@ -162,7 +160,7 @@ function Theme:Tween(instance: any, duration: number, props: { [string]: any })
 		return nil
 	end
 	local ok: boolean, tween: any = pcall(function()
-		local info = self._TweenInfo.new(duration, self._Enum.EasingStyle.Cubic, self._Enum.EasingDirection.Out)
+		local info = self._TweenInfo.new(duration, self._Enum.EasingStyle.Quint, self._Enum.EasingDirection.Out)
 		local tw = self._TweenService:Create(instance, info, props)
 		tw:Play()
 		return tw
@@ -175,7 +173,7 @@ end
 
 function Theme:AddCorner(parent: any, radius: number?)
 	local c = self._compat:NewInstance("UICorner", parent)
-	c.CornerRadius = self._UDim.new(0, radius or 10)
+	c.CornerRadius = self._UDim.new(0, radius or 12)
 	return c
 end
 
@@ -184,7 +182,7 @@ function Theme:AddStroke(parent: any, colorKey: string?, thickness: number?, tra
 	s.Color = self:Color(colorKey or "border")
 	s.Thickness = thickness or 1
 	pcall(function()
-		s.Transparency = transparency or 0.25
+		s.Transparency = transparency or 0.45
 		s.ApplyStrokeMode = self._Enum.ApplyStrokeMode.Border
 	end)
 	return s
@@ -202,7 +200,7 @@ end
 
 function Theme:AddListLayout(parent: any, spacing: number?, horizontal: boolean?)
 	local l = self._compat:NewInstance("UIListLayout", parent)
-	l.Padding = self._UDim.new(0, spacing or 4)
+	l.Padding = self._UDim.new(0, spacing or 6)
 	l.SortOrder = self._Enum.SortOrder.LayoutOrder
 	if horizontal then
 		l.FillDirection = self._Enum.FillDirection.Horizontal
@@ -219,7 +217,7 @@ function Theme:CreateHairline(parent: any, position: any?, colorKey: string?): a
 	line.Size = self._UDim2.new(1, 0, 0, 1)
 	line.Position = position or self._UDim2.new(0, 0, 1, -1)
 	line.BackgroundColor3 = self:Color(colorKey or "border")
-	line.BackgroundTransparency = 0.2
+	line.BackgroundTransparency = 0.55
 	line.BorderSizePixel = 0
 	return line
 end
@@ -280,7 +278,7 @@ function Theme:CreateButton(parent: any, props: ButtonProps): any
 	if props.layoutOrder then
 		btn.LayoutOrder = props.layoutOrder
 	end
-	self:AddCorner(btn, props.corner or 8)
+	self:AddCorner(btn, props.corner or 10)
 	if props.stroke ~= false then
 		self:AddStroke(btn)
 	end
@@ -311,7 +309,7 @@ function Theme:CreateTextBox(parent: any, props: TextBoxProps): any
 	if props.layoutOrder then
 		box.LayoutOrder = props.layoutOrder
 	end
-	self:AddCorner(box, 8)
+	self:AddCorner(box, 10)
 	self:AddStroke(box)
 	self:AddPadding(box, 8, 4)
 	return box
