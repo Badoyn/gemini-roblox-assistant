@@ -181,7 +181,7 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 				name = "Quote_" .. idx,
 				size = UDim2Lib.new(1, 0, 0, 0),
 				colorKey = "elevated",
-				corner = 4,
+				corner = 8,
 				stroke = true,
 				layoutOrder = idx,
 			})
@@ -201,7 +201,7 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 				name = "CodeBlock_" .. idx,
 				size = UDim2Lib.new(1, 0, 0, 0),
 				colorKey = "deepest",
-				corner = 8,
+				corner = 12,
 				stroke = true,
 				layoutOrder = idx,
 			})
@@ -240,7 +240,7 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 				size = UDim2Lib.new(0, 52, 0, 24),
 				textSize = 12,
 				colorKey = "hover",
-				corner = 4,
+				corner = 6,
 				layoutOrder = 1,
 				onClick = function()
 					if opts.onCopy then
@@ -255,7 +255,7 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 				textSize = 12,
 				colorKey = "primaryFill",
 				textColorKey = "primaryText",
-				corner = 4,
+				corner = 6,
 				stroke = false,
 				layoutOrder = 2,
 				onClick = function()

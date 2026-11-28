@@ -238,6 +238,39 @@ test("GeminiClient auto-recovers once on 404 suggesting replacement model", func
 	assertEq(#seenUrls, 2, "retried with replacement model")
 end)
 
+test("GeminiClient switches to fallback model on persistent 503 overload", function()
+	local seenUrls = {}
+	local mock = RobloxMock.BuildEnvironment("full_unc", {
+		httpHandler = function(req)
+			table.insert(seenUrls, req.Url)
+			if string.find(req.Url, "gemini-3.8-flash", 1, true) then
+				return {
+					Success = false,
+					StatusCode = 503,
+					StatusMessage = "Service Unavailable",
+					Body = '{"error":{"code":503,"status":"UNAVAILABLE","message":"Model overloaded"}}',
+				}
+			end
+			return {
+				Success = true,
+				StatusCode = 200,
+				Body = '{"candidates":[{"content":{"parts":[{"text":"Handled by fallback hydrogen"}]},"finishReason":"STOP"}]}',
+			}
+		end,
+	})
+	local compat = CompatibilityLayer.new(mock.env)
+	local settings = SettingsManager.new(compat)
+	settings:Set("apiKey", "AIzaSyValidMockKey12345")
+	settings:Set("model", "gemini-3.8-flash")
+	local client = GeminiClient.new(compat, settings)
+
+	local res = client:GenerateContent({ { role = "user", parts = { { text = "Hello" } } } })
+	assertTrue(res.ok and res.text == "Handled by fallback hydrogen", "recovered via fallback model on 503")
+	assertEq(res.model, "gemini-4-hydrogen", "reported fallback model used")
+	assertEq(res.fallbackFrom, "gemini-3.8-flash", "reported original 503 model")
+	assertEq(#seenUrls, 4, "3 attempts on primary + 1 fallback attempt")
+end)
+
 -- 4. ContextAnalyzer tests
 test("ContextAnalyzer collapses repetitive parts, reads client scripts via decompile, respects server boundary & char budget", function()
 	local mock = RobloxMock.BuildEnvironment("full_unc")

@@ -133,7 +133,7 @@ function UIController:_buildGui()
 		size = UDim2Lib.new(0, profile.windowWidth, 0, profile.windowHeight),
 		position = UDim2Lib.new(0.5, -math.floor(profile.windowWidth / 2), 0.5, -math.floor(profile.windowHeight / 2)),
 		colorKey = "bg",
-		corner = 12,
+		corner = 18,
 		stroke = true,
 	})
 	mainWindow.ClipsDescendants = true
@@ -160,17 +160,18 @@ function UIController:_buildGui()
 	self._theme:CreateLabel(headerInner, {
 		name = "Title",
 		text = "Gemini Assistant",
-		size = UDim2Lib.new(0, 148, 1, 0),
-		textSize = 14,
+		size = UDim2Lib.new(0, if profile.isMobile then 116 else 132, 1, 0),
+		textSize = if profile.isMobile then 13 else 14,
 		font = EnumLib.Font.GothamMedium,
 		colorKey = "text",
 	})
 
 	-- Signature status dot + mono model readout
+	local statusStart = if profile.isMobile then 120 else 136
 	local statusWrap = self._theme:CreateFrame(headerInner, {
 		name = "StatusReadout",
-		size = UDim2Lib.new(1, -220, 1, 0),
-		position = UDim2Lib.new(0, 152, 0, 0),
+		size = UDim2Lib.new(1, -(statusStart + 60), 1, 0),
+		position = UDim2Lib.new(0, statusStart, 0, 0),
 		colorKey = "surface",
 	})
 	statusWrap.BackgroundTransparency = 1
@@ -187,17 +188,17 @@ function UIController:_buildGui()
 	local statusLabel = self._theme:CreateLabel(statusWrap, {
 		name = "StatusModel",
 		text = tostring(self._settings:Get("model")),
-		size = UDim2Lib.new(1, -16, 1, 0),
-		position = UDim2Lib.new(0, 14, 0, 0),
-		textSize = 12,
+		size = UDim2Lib.new(1, -14, 1, 0),
+		position = UDim2Lib.new(0, 12, 0, 0),
+		textSize = 11,
 		font = EnumLib.Font.Code,
 		colorKey = "textMuted",
 	})
 	self._statusLabel = statusLabel
 
 	local headerControls = self._theme:CreateFrame(headerInner, {
-		size = UDim2Lib.new(0, 64, 1, 0),
-		position = UDim2Lib.new(1, -64, 0, 0),
+		size = UDim2Lib.new(0, 56, 1, 0),
+		position = UDim2Lib.new(1, -56, 0, 0),
 	})
 	headerControls.BackgroundTransparency = 1
 	local hcLayout = self._theme:AddListLayout(headerControls, 4, true)
@@ -205,9 +206,9 @@ function UIController:_buildGui()
 
 	local collapseBtn = self._theme:CreateButton(headerControls, {
 		text = "-",
-		size = UDim2Lib.new(0, 28, 0, 28),
+		size = UDim2Lib.new(0, 24, 0, 24),
 		colorKey = "elevated",
-		corner = 6,
+		corner = 8,
 		layoutOrder = 1,
 		onClick = function()
 			self:ToggleCollapsed()
@@ -217,10 +218,10 @@ function UIController:_buildGui()
 
 	self._theme:CreateButton(headerControls, {
 		text = "x",
-		size = UDim2Lib.new(0, 28, 0, 28),
+		size = UDim2Lib.new(0, 24, 0, 24),
 		colorKey = "elevated",
 		textColorKey = "textMuted",
-		corner = 6,
+		corner = 8,
 		layoutOrder = 2,
 		onClick = function()
 			self:Destroy()
@@ -248,15 +249,15 @@ function UIController:_buildGui()
 	self._tabIndicators = {} :: { [string]: any }
 
 	for idx, tabName in ipairs(TABS) do
-		local tabW = if profile.isMobile then 72 else 92
+		local tabW = if profile.isMobile then 60 else 84
 		local btn = self._theme:CreateButton(tabInner, {
 			name = "Tab_" .. tabName,
 			text = tabName,
 			size = UDim2Lib.new(0, tabW, 1, 0),
-			textSize = profile.fontSize,
+			textSize = if profile.isMobile then 12 else profile.fontSize,
 			colorKey = if tabName == self._activeTab then "elevated" else "surface",
 			textColorKey = if tabName == self._activeTab then "text" else "textMuted",
-			corner = 6,
+			corner = 8,
 			stroke = false,
 			layoutOrder = idx,
 			onClick = function()
@@ -308,7 +309,7 @@ function UIController:_buildGui()
 	self._toastLabel.BackgroundTransparency = 1
 	self._toastLabel.Visible = false
 	self._toastLabel.ZIndex = 40
-	self._theme:AddCorner(self._toastLabel, 6)
+	self._theme:AddCorner(self._toastLabel, 10)
 	self._theme:AddStroke(self._toastLabel, "border", 1)
 
 	-- Bind reactive subscriptions
@@ -450,7 +451,7 @@ function UIController:_showModalText(title: string, content: string)
 		size = UDim2Lib.new(0.86, 0, 0.72, 0),
 		position = UDim2Lib.new(0.07, 0, 0.14, 0),
 		colorKey = "surface",
-		corner = 10,
+		corner = 14,
 		stroke = true,
 	})
 	modal.ZIndex = 50
@@ -491,7 +492,7 @@ function UIController:_confirmDialog(title: string, bodyText: string, onConfirm:
 		size = UDim2Lib.new(0.76, 0, 0, 168),
 		position = UDim2Lib.new(0.12, 0, 0.34, 0),
 		colorKey = "surface",
-		corner = 10,
+		corner = 14,
 		stroke = true,
 	})
 	modal.ZIndex = 60
@@ -547,7 +548,7 @@ function UIController:_buildExplorerTab(parent: any): any
 	})
 	self._theme:AddListLayout(toolbar, 8, true)
 
-	local searchW = if self._profile.isMobile then -148 else -84
+	local searchW = if self._profile.isMobile then -124 else -72
 	local searchBox = self._theme:CreateTextBox(toolbar, {
 		placeholder = "Search",
 		size = UDim2Lib.new(1, searchW, 1, 0),
@@ -559,7 +560,7 @@ function UIController:_buildExplorerTab(parent: any): any
 
 	self._theme:CreateButton(toolbar, {
 		text = "Refresh",
-		size = UDim2Lib.new(0, 76, 1, 0),
+		size = UDim2Lib.new(0, 64, 1, 0),
 		layoutOrder = 2,
 		onClick = function()
 			self._explorer:Refresh()
@@ -571,7 +572,7 @@ function UIController:_buildExplorerTab(parent: any): any
 		local toggleBtn: any
 		toggleBtn = self._theme:CreateButton(toolbar, {
 			text = "Props",
-			size = UDim2Lib.new(0, 56, 1, 0),
+			size = UDim2Lib.new(0, 48, 1, 0),
 			colorKey = "primaryFill",
 			textColorKey = "primaryText",
 			stroke = false,
@@ -598,7 +599,7 @@ function UIController:_buildExplorerTab(parent: any): any
 		colorKey = "surface",
 		transparency = 0,
 	})
-	self._theme:AddCorner(treeScroll, 8)
+	self._theme:AddCorner(treeScroll, 12)
 	self._theme:AddStroke(treeScroll)
 	self._theme:AddPadding(treeScroll, 4, 4)
 	self._theme:AddListLayout(treeScroll, 4, false)
@@ -609,7 +610,7 @@ function UIController:_buildExplorerTab(parent: any): any
 		size = if self._profile.isMobile then UDim2Lib.new(1, 0, 1, 0) else UDim2Lib.new(0.52, -4, 1, 0),
 		position = if self._profile.isMobile then UDim2Lib.new(0, 0, 0, 0) else UDim2Lib.new(0.48, 4, 0, 0),
 		colorKey = "surface",
-		corner = 8,
+		corner = 12,
 		stroke = true,
 	})
 	if self._profile.isMobile then
@@ -727,7 +728,7 @@ function UIController:_renderExplorerTree()
 			name = "TreeRow_" .. idx,
 			size = UDim2Lib.new(1, 0, 0, rowH),
 			colorKey = if isSel then "elevated" else "surface",
-			corner = 4,
+			corner = 8,
 			layoutOrder = idx,
 		})
 		if not isSel then
@@ -907,7 +908,7 @@ function UIController:_buildChatTab(parent: any): any
 
 	self._theme:CreateButton(topBar, {
 		text = if self._profile.isMobile then "Analyze" else "Analyze place",
-		size = UDim2Lib.new(0, if self._profile.isMobile then 68 else 104, 1, 0),
+		size = UDim2Lib.new(0, if self._profile.isMobile then 60 else 96, 1, 0),
 		colorKey = "primaryFill",
 		textColorKey = "primaryText",
 		stroke = false,
@@ -924,21 +925,21 @@ function UIController:_buildChatTab(parent: any): any
 
 	local ctxToggleBtn: any
 	ctxToggleBtn = self._theme:CreateButton(topBar, {
-		text = if self._attachPlaceInChat then "Context: on" else "Context: off",
-		size = UDim2Lib.new(0, if self._profile.isMobile then 84 else 96, 1, 0),
+		text = if self._attachPlaceInChat then "Ctx: on" else "Ctx: off",
+		size = UDim2Lib.new(0, if self._profile.isMobile then 64 else 80, 1, 0),
 		colorKey = "elevated",
 		textColorKey = if self._attachPlaceInChat then "success" else "textMuted",
 		layoutOrder = 2,
 		onClick = function()
 			self._attachPlaceInChat = not self._attachPlaceInChat
-			ctxToggleBtn.Text = if self._attachPlaceInChat then "Context: on" else "Context: off"
+			ctxToggleBtn.Text = if self._attachPlaceInChat then "Ctx: on" else "Ctx: off"
 			ctxToggleBtn.TextColor3 = self._theme:Color(if self._attachPlaceInChat then "success" else "textMuted")
 		end,
 	})
 
 	self._theme:CreateButton(topBar, {
 		text = if self._profile.isMobile then "Retry" else "Regenerate",
-		size = UDim2Lib.new(0, if self._profile.isMobile then 56 else 84, 1, 0),
+		size = UDim2Lib.new(0, if self._profile.isMobile then 48 else 80, 1, 0),
 		layoutOrder = 3,
 		onClick = function()
 			self:_runAsyncAction("Regenerating response", function()
@@ -949,7 +950,7 @@ function UIController:_buildChatTab(parent: any): any
 
 	self._theme:CreateButton(topBar, {
 		text = "Clear",
-		size = UDim2Lib.new(0, 56, 1, 0),
+		size = UDim2Lib.new(0, if self._profile.isMobile then 46 else 52, 1, 0),
 		textColorKey = "textMuted",
 		layoutOrder = 4,
 		onClick = function()
@@ -969,7 +970,7 @@ function UIController:_buildChatTab(parent: any): any
 	})
 
 	local feedTop = chipTop + 24
-	local inputH = 72
+	local inputH = 68
 	local feed = self._theme:CreateScrollingFrame(container, {
 		name = "ChatFeed",
 		size = UDim2Lib.new(1, 0, 1, -(feedTop + inputH + 8)),
@@ -977,7 +978,7 @@ function UIController:_buildChatTab(parent: any): any
 		colorKey = "surface",
 		transparency = 0,
 	})
-	self._theme:AddCorner(feed, 8)
+	self._theme:AddCorner(feed, 12)
 	self._theme:AddStroke(feed)
 	self._theme:AddPadding(feed, 12, 12)
 	self._theme:AddListLayout(feed, 8, false)
@@ -1008,7 +1009,7 @@ function UIController:_buildChatTab(parent: any): any
 	local attachBtn: any
 	attachBtn = self._theme:CreateButton(sendActions, {
 		text = "+ Editor",
-		size = UDim2Lib.new(1, 0, 0, 32),
+		size = UDim2Lib.new(1, 0, 0, 28),
 		textSize = 12,
 		colorKey = "elevated",
 		textColorKey = "textMuted",
@@ -1077,7 +1078,7 @@ function UIController:_renderChatMessages()
 			name = "Msg_" .. idx,
 			size = UDim2Lib.new(1, 0, 0, 0),
 			colorKey = if isUser then "userBubble" else "deepest",
-			corner = 8,
+			corner = 12,
 			stroke = true,
 			layoutOrder = idx,
 		})
@@ -1148,10 +1149,12 @@ function UIController:_buildEditorTab(parent: any): any
 	})
 	self._theme:AddListLayout(fileBar, 4, true)
 
+	local fileBtnW = if self._profile.isMobile then 36 else 44
+	local fileBtnsReserve = (fileBtnW * 5) + (4 * 5)
 	local nameBox = self._theme:CreateTextBox(fileBar, {
 		text = self._editor:GetScriptName(),
 		placeholder = "script.luau",
-		size = UDim2Lib.new(1, -244, 1, 0),
+		size = UDim2Lib.new(1, -fileBtnsReserve, 1, 0),
 		font = EnumLib.Font.Code,
 		layoutOrder = 1,
 	})
@@ -1167,18 +1170,18 @@ function UIController:_buildEditorTab(parent: any): any
 			textColorKey = textColorKey,
 			stroke = stroke,
 			textSize = 12,
-			corner = 6,
+			corner = 8,
 			layoutOrder = order,
 			onClick = cb,
 		})
 	end
 
-	addBarBtn(fileBar, "Save", 44, "elevated", "text", true, 2, function()
+	addBarBtn(fileBar, "Save", fileBtnW, "elevated", "text", true, 2, function()
 		self._editor:SetScriptName(nameBox.Text)
 		local ok, pathOrErr = self._editor:Save(nameBox.Text)
 		self:ShowToast(if ok then ("Saved " .. pathOrErr) else pathOrErr)
 	end)
-	addBarBtn(fileBar, "Load", 44, "elevated", "text", true, 3, function()
+	addBarBtn(fileBar, "Load", fileBtnW, "elevated", "text", true, 3, function()
 		local saved = self._editor:ListSaved()
 		if #saved == 0 then
 			self:ShowToast("No saved scripts")
@@ -1199,17 +1202,17 @@ function UIController:_buildEditorTab(parent: any): any
 			self:_showSavedScriptsModal(saved, nameBox)
 		end
 	end)
-	addBarBtn(fileBar, "Undo", 44, "elevated", "text", true, 4, function()
+	addBarBtn(fileBar, "Undo", fileBtnW, "elevated", "text", true, 4, function()
 		if self._editor:Undo() then
 			self:ShowToast("Undone")
 		else
 			self:ShowToast("Nothing to undo")
 		end
 	end)
-	addBarBtn(fileBar, "Copy", 44, "elevated", "text", true, 5, function()
+	addBarBtn(fileBar, "Copy", fileBtnW, "elevated", "text", true, 5, function()
 		self:CopyTextWithFallback(self._editor:GetText(), "script")
 	end)
-	addBarBtn(fileBar, "Find", 44, "elevated", "text", true, 6, function()
+	addBarBtn(fileBar, "Find", fileBtnW, "elevated", "text", true, 6, function()
 		self._findVisible = not self._findVisible
 		self._findBar.Visible = self._findVisible
 		self:_updateEditorCanvasLayout()
@@ -1225,33 +1228,33 @@ function UIController:_buildEditorTab(parent: any): any
 	})
 	self._theme:AddListLayout(aiBar, 4, true)
 
-	addBarBtn(aiBar, "Ask AI", 64, "primaryFill", "primaryText", false, 1, function()
+	addBarBtn(aiBar, "Ask AI", if self._profile.isMobile then 52 else 60, "primaryFill", "primaryText", false, 1, function()
 		local sel = self._editor:GetSelectedOrContextFragment()
 		self:_runAsyncAction("Analyzing fragment", function()
 			local res = self._codeGen:ExplainCode(sel.fragment, self._editor:GetText())
 			self:_showAiEditorResult(if sel.isSelection then "Ask AI · Selection" else "Ask AI · Context", res)
 		end)
 	end)
-	addBarBtn(aiBar, "Fix", 44, "elevated", "text", true, 2, function()
+	addBarBtn(aiBar, "Fix", if self._profile.isMobile then 36 else 42, "elevated", "text", true, 2, function()
 		self:_runAsyncAction("Fixing script", function()
 			local res = self._codeGen:FixScript(self._editor:GetText())
 			self:_showAiEditorResult("Fix suggestion", res)
 		end)
 	end)
-	addBarBtn(aiBar, "Optimize", 68, "elevated", "text", true, 3, function()
+	addBarBtn(aiBar, if self._profile.isMobile then "Opt" else "Optimize", if self._profile.isMobile then 40 else 64, "elevated", "text", true, 3, function()
 		self:_runAsyncAction("Optimizing script", function()
 			local res = self._codeGen:OptimizeScript(self._editor:GetText())
 			self:_showAiEditorResult("Optimization", res)
 		end)
 	end)
-	addBarBtn(aiBar, "Check", 52, "elevated", "textMuted", true, 4, function()
+	addBarBtn(aiBar, "Check", if self._profile.isMobile then 46 else 52, "elevated", "textMuted", true, 4, function()
 		local okSyn, synErr = self._editor:CheckSyntax()
 		self._editorOutput.Text = if okSyn
 			then "Syntax check passed"
 			else ("Syntax error: " .. tostring(synErr))
 		self:ShowToast(if okSyn then "Syntax ok" else "Syntax error")
 	end)
-	addBarBtn(aiBar, "Run", 48, "elevated", "warning", true, 5, function()
+	addBarBtn(aiBar, "Run", if self._profile.isMobile then 40 else 46, "elevated", "warning", true, 5, function()
 		local execFn = function()
 			local res = self._editor:ExecuteManual(true)
 			local lines = table.clone(res.output)
@@ -1360,7 +1363,7 @@ function UIController:_buildEditorTab(parent: any): any
 		colorKey = "deepest",
 		transparency = 0,
 	})
-	self._theme:AddCorner(editorBox, 8)
+	self._theme:AddCorner(editorBox, 12)
 	self._theme:AddStroke(editorBox)
 	self._editorBox = editorBox
 	self._editorFindTop = findTop
@@ -1438,7 +1441,7 @@ function UIController:_buildEditorTab(parent: any): any
 		size = UDim2Lib.new(1, 0, 0, 64),
 		position = UDim2Lib.new(0, 0, 1, -64),
 		colorKey = "surface",
-		corner = 8,
+		corner = 12,
 		stroke = true,
 	})
 	self._theme:AddPadding(bottomWrap, 8, 4)
@@ -1513,7 +1516,7 @@ function UIController:_showSavedScriptsModal(savedList: { any }, nameBox: any)
 		size = UDim2Lib.new(0.76, 0, 0.68, 0),
 		position = UDim2Lib.new(0.12, 0, 0.16, 0),
 		colorKey = "surface",
-		corner = 10,
+		corner = 14,
 		stroke = true,
 	})
 	modal.ZIndex = 55
@@ -1729,7 +1732,7 @@ function UIController:_buildSettingsTab(parent: any): any
 		name = "ModelList",
 		size = UDim2Lib.new(1, 0, 0, 0),
 		colorKey = "surface",
-		corner = 8,
+		corner = 12,
 		stroke = true,
 		layoutOrder = order,
 	})
@@ -1818,6 +1821,7 @@ function UIController:_buildSettingsTab(parent: any): any
 	addNumericSetting("Context budget (chars)", "maxContextChars")
 	addNumericSetting("Max tree depth", "maxTreeDepth")
 	addToggleSetting("Include client script sources", "includeScriptSources")
+	addToggleSetting("Auto-switch model on 503 overload", "autoFallbackOnOverload")
 	addToggleSetting("Confirm before running code", "confirmBeforeRun")
 
 	-- Diagnostics
@@ -1833,7 +1837,7 @@ function UIController:_buildSettingsTab(parent: any): any
 	local diagBox = self._theme:CreateFrame(scroll, {
 		size = UDim2Lib.new(1, 0, 0, 0),
 		colorKey = "deepest",
-		corner = 8,
+		corner = 12,
 		stroke = true,
 		layoutOrder = order,
 	})
@@ -1878,7 +1882,7 @@ function UIController:_renderModelList()
 			name = "ModelRow_" .. i,
 			size = UDim2Lib.new(1, 0, 0, rowH),
 			colorKey = if isSel then "elevated" else "surface",
-			corner = 6,
+			corner = 8,
 			layoutOrder = i,
 		})
 		if not isSel then

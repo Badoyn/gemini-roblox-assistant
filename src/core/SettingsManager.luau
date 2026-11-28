@@ -11,6 +11,7 @@ export type SettingsData = {
 	maxChildrenPerNode: number,
 	includeScriptSources: boolean,
 	autoAttachContext: boolean,
+	autoFallbackOnOverload: boolean,
 	confirmBeforeRun: boolean,
 	requestTimeoutSec: number,
 	systemPrompt: string,
@@ -64,6 +65,7 @@ local function cloneDefaults(): SettingsData
 		maxChildrenPerNode = 40,
 		includeScriptSources = true,
 		autoAttachContext = false,
+		autoFallbackOnOverload = true,
 		confirmBeforeRun = true,
 		requestTimeoutSec = 30,
 		systemPrompt = SettingsManager.DEFAULT_SYSTEM_PROMPT,
@@ -124,6 +126,9 @@ function SettingsManager:_sanitizeAndApply(raw: { [string]: any })
 	if type(raw.autoAttachContext) == "boolean" then
 		self._data.autoAttachContext = raw.autoAttachContext
 	end
+	if type(raw.autoFallbackOnOverload) == "boolean" then
+		self._data.autoFallbackOnOverload = raw.autoFallbackOnOverload
+	end
 	if type(raw.confirmBeforeRun) == "boolean" then
 		self._data.confirmBeforeRun = raw.confirmBeforeRun
 	end
@@ -134,7 +139,7 @@ function SettingsManager:_sanitizeAndApply(raw: { [string]: any })
 		self._data.systemPrompt = raw.systemPrompt
 	end
 	if type(raw.uiScale) == "number" then
-		self._data.uiScale = clamp(raw.uiScale, 0.75, 1.5)
+		self._data.uiScale = clamp(raw.uiScale, 0.65, 1.4)
 	end
 end
 

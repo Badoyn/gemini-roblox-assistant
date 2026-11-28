@@ -133,21 +133,21 @@ end
 function Theme:GetLayoutProfile(viewportX: number, viewportY: number, touchEnabled: boolean, uiScale: number?): LayoutProfile
 	local scale = uiScale or 1.0
 	local isMobile = (viewportX < 760) or (touchEnabled and viewportX < 920)
-	local rawW = if isMobile then math.max(304, viewportX * 0.94) else math.min(960 * scale, viewportX * 0.88)
-	local rawH = if isMobile then math.max(384, viewportY * 0.84) else math.min(640 * scale, viewportY * 0.86)
+	local rawW = if isMobile then math.clamp(viewportX * 0.84, 280, 460) else math.min(660 * scale, viewportX * 0.68)
+	local rawH = if isMobile then math.clamp(viewportY * 0.72, 320, 460) else math.min(452 * scale, viewportY * 0.70)
 
 	return {
 		isMobile = isMobile,
 		windowWidth = snap4(rawW),
 		windowHeight = snap4(rawH),
-		headerHeight = if isMobile then 44 else 40,
-		tabBarHeight = if isMobile then 40 else 36,
-		rowHeight = if isMobile then 36 else 28,
-		buttonHeight = if isMobile then 36 else 28,
-		fontSize = if isMobile then 14 else 13,
+		headerHeight = if isMobile then 40 else 36,
+		tabBarHeight = if isMobile then 36 else 32,
+		rowHeight = if isMobile then 32 else 28,
+		buttonHeight = if isMobile then 32 else 28,
+		fontSize = if isMobile then 13 else 13,
 		smallFontSize = 12,
-		codeFontSize = 13,
-		padding = if isMobile then 8 else 12,
+		codeFontSize = 12,
+		padding = 8,
 		gap = 8,
 	}
 end
@@ -175,7 +175,7 @@ end
 
 function Theme:AddCorner(parent: any, radius: number?)
 	local c = self._compat:NewInstance("UICorner", parent)
-	c.CornerRadius = self._UDim.new(0, radius or 6)
+	c.CornerRadius = self._UDim.new(0, radius or 10)
 	return c
 end
 
@@ -280,7 +280,7 @@ function Theme:CreateButton(parent: any, props: ButtonProps): any
 	if props.layoutOrder then
 		btn.LayoutOrder = props.layoutOrder
 	end
-	self:AddCorner(btn, props.corner or 6)
+	self:AddCorner(btn, props.corner or 8)
 	if props.stroke ~= false then
 		self:AddStroke(btn)
 	end
@@ -311,7 +311,7 @@ function Theme:CreateTextBox(parent: any, props: TextBoxProps): any
 	if props.layoutOrder then
 		box.LayoutOrder = props.layoutOrder
 	end
-	self:AddCorner(box, 6)
+	self:AddCorner(box, 8)
 	self:AddStroke(box)
 	self:AddPadding(box, 8, 4)
 	return box

@@ -1008,6 +1008,7 @@ __GEMINI_MODULES["SettingsManager"] = function()
 		maxChildrenPerNode: number,
 		includeScriptSources: boolean,
 		autoAttachContext: boolean,
+		autoFallbackOnOverload: boolean,
 		confirmBeforeRun: boolean,
 		requestTimeoutSec: number,
 		systemPrompt: string,
@@ -1061,6 +1062,7 @@ __GEMINI_MODULES["SettingsManager"] = function()
 			maxChildrenPerNode = 40,
 			includeScriptSources = true,
 			autoAttachContext = false,
+			autoFallbackOnOverload = true,
 			confirmBeforeRun = true,
 			requestTimeoutSec = 30,
 			systemPrompt = SettingsManager.DEFAULT_SYSTEM_PROMPT,
@@ -1121,6 +1123,9 @@ __GEMINI_MODULES["SettingsManager"] = function()
 		if type(raw.autoAttachContext) == "boolean" then
 			self._data.autoAttachContext = raw.autoAttachContext
 		end
+		if type(raw.autoFallbackOnOverload) == "boolean" then
+			self._data.autoFallbackOnOverload = raw.autoFallbackOnOverload
+		end
 		if type(raw.confirmBeforeRun) == "boolean" then
 			self._data.confirmBeforeRun = raw.confirmBeforeRun
 		end
@@ -1131,7 +1136,7 @@ __GEMINI_MODULES["SettingsManager"] = function()
 			self._data.systemPrompt = raw.systemPrompt
 		end
 		if type(raw.uiScale) == "number" then
-			self._data.uiScale = clamp(raw.uiScale, 0.75, 1.5)
+			self._data.uiScale = clamp(raw.uiScale, 0.65, 1.4)
 		end
 	end
 
@@ -1515,12 +1520,19 @@ __GEMINI_MODULES["GeminiClient"] = function()
 			totalTokens: number,
 		}?,
 		model: string?,
+		fallbackFrom: string?,
 	}
 
 	local GeminiClient = {}
 	GeminiClient.__index = GeminiClient
 
 	local BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+	local OVERLOAD_FALLBACK_CHAIN = {
+		"gemini-4-hydrogen",
+		"gemini-3.8-flash",
+		"gemini-4-argon",
+	}
 
 	local RETRYABLE_STATUS: { [number]: boolean } = {
 		[408] = true,
@@ -1564,6 +1576,13 @@ __GEMINI_MODULES["GeminiClient"] = function()
 				local status = tostring(errObj.status or "")
 				local msg = tostring(errObj.message or "Unknown API error")
 				return sanitizeSecret(string.format("Gemini API Error (%s %s): %s", tostring(code), status, msg), apiKey)
+			end
+			-- Strip HTML error pages cleanly if proxy/gateway returned HTML 503
+			if not string.find(bodyStr, "<html", 1, true) and not string.find(bodyStr, "<!DOCTYPE", 1, true) then
+				local trimmed = string.gsub(string.sub(bodyStr, 1, 220), "%s+", " ")
+				if trimmed ~= "" then
+					return sanitizeSecret(string.format("HTTP %s: %s", tostring(resp.StatusCode), trimmed), apiKey)
+				end
 			end
 		end
 		local fallback = resp.Error or resp.StatusMessage or ("HTTP " .. tostring(resp.StatusCode))
@@ -1698,39 +1717,51 @@ __GEMINI_MODULES["GeminiClient"] = function()
 			}
 		end
 
-		local maxAttempts = 3
+		local originalModel = cleanModel
+		local maxPrimaryAttempts = 3
 		local lastResult: GeminiResult = { ok = false, error = "Unknown error", model = cleanModel }
 		local used404Fallback = false
+		local triedModels: { [string]: boolean } = { [cleanModel] = true }
 
-		for attempt = 1, maxAttempts do
+		local function sendOnce(targetModel: string, targetUrl: string, targetBody: string): (boolean, GeminiResult, number)
 			local resp = self._compat:HttpRequest({
-				Url = url,
+				Url = targetUrl,
 				Method = "POST",
 				Headers = {
 					["Content-Type"] = "application/json",
 					["x-goog-api-key"] = apiKey,
 				},
-				Body = bodyJson,
+				Body = targetBody,
 				TimeoutSeconds = cfg.requestTimeoutSec or 30,
 			})
-
 			if resp.Success then
-				local parsed = self:_parseGenerateResponse(resp.Body, cleanModel, apiKey)
+				local parsed = self:_parseGenerateResponse(resp.Body, targetModel, apiKey)
 				parsed.statusCode = resp.StatusCode
-				return parsed
+				if targetModel ~= originalModel then
+					parsed.fallbackFrom = originalModel
+				end
+				return true, parsed, resp.StatusCode or 200
 			end
-
 			local errMsg: string = self:_extractErrorMessage(resp, apiKey)
-			lastResult = {
+			local sc: number = resp.StatusCode or 0
+			return false, {
 				ok = false,
 				error = errMsg,
-				statusCode = resp.StatusCode,
-				model = cleanModel,
-			}
+				statusCode = sc,
+				model = targetModel,
+			}, sc
+		end
 
-			local statusCode: number = resp.StatusCode or 0
+		for attempt = 1, maxPrimaryAttempts do
+			local okCall, res, statusCode = sendOnce(cleanModel, url, bodyJson)
+			if okCall then
+				return res
+			end
+			lastResult = res
+			local errMsg = tostring(res.error or "")
+
 			-- Auto-recover once if Google returns 404 suggesting a newer model (e.g. gemini-2.5-flash -> gemini-3.8-flash)
-			if statusCode == 404 and not used404Fallback and attempt < maxAttempts then
+			if statusCode == 404 and not used404Fallback and attempt < maxPrimaryAttempts then
 				local matchedModel: any = string.match(errMsg, "use%s+models/([%w%._%-]+)")
 				local suggested: string? = if type(matchedModel) == "string" then matchedModel else nil
 				if not suggested and cleanModel ~= "gemini-3.8-flash" then
@@ -1739,6 +1770,7 @@ __GEMINI_MODULES["GeminiClient"] = function()
 				if suggested and suggested ~= cleanModel then
 					used404Fallback = true
 					cleanModel = suggested :: string
+					triedModels[cleanModel] = true
 					if opts.model == nil then
 						self._settings:Set("model", cleanModel)
 					end
@@ -1751,11 +1783,36 @@ __GEMINI_MODULES["GeminiClient"] = function()
 				end
 			end
 
-			if RETRYABLE_STATUS[statusCode] and attempt < maxAttempts then
-				local backoff = attempt * 1.0
+			if RETRYABLE_STATUS[statusCode] and attempt < maxPrimaryAttempts then
+				local backoff = if statusCode == 503 then (attempt * 1.4) else (attempt * 1.0)
 				self._compat:Wait(backoff)
 			else
 				break
+			end
+		end
+
+		-- If server returned 503 (high demand / overloaded) after retries, try healthy fallback models
+		if lastResult.statusCode == 503 and cfg.autoFallbackOnOverload ~= false and opts.model == nil then
+			local fallbackCount = 0
+			for _, candidate in ipairs(OVERLOAD_FALLBACK_CHAIN) do
+				if not triedModels[candidate] and fallbackCount < 2 then
+					triedModels[candidate] = true
+					fallbackCount += 1
+					local okFbEnc, fbBody, fbUrl = buildBody(candidate)
+					if okFbEnc then
+						local okFb, fbRes = sendOnce(candidate, fbUrl, fbBody)
+						if okFb then
+							return fbRes
+						end
+						lastResult = fbRes
+					end
+				end
+			end
+			if lastResult.statusCode == 503 then
+				lastResult.error = string.format(
+					"Gemini API Error (503 UNAVAILABLE): %s and fallback models are temporarily overloaded. Retry shortly or switch model in Settings.",
+					originalModel
+				)
 			end
 		end
 
@@ -4029,21 +4086,21 @@ __GEMINI_MODULES["Theme"] = function()
 	function Theme:GetLayoutProfile(viewportX: number, viewportY: number, touchEnabled: boolean, uiScale: number?): LayoutProfile
 		local scale = uiScale or 1.0
 		local isMobile = (viewportX < 760) or (touchEnabled and viewportX < 920)
-		local rawW = if isMobile then math.max(304, viewportX * 0.94) else math.min(960 * scale, viewportX * 0.88)
-		local rawH = if isMobile then math.max(384, viewportY * 0.84) else math.min(640 * scale, viewportY * 0.86)
+		local rawW = if isMobile then math.clamp(viewportX * 0.84, 280, 460) else math.min(660 * scale, viewportX * 0.68)
+		local rawH = if isMobile then math.clamp(viewportY * 0.72, 320, 460) else math.min(452 * scale, viewportY * 0.70)
 
 		return {
 			isMobile = isMobile,
 			windowWidth = snap4(rawW),
 			windowHeight = snap4(rawH),
-			headerHeight = if isMobile then 44 else 40,
-			tabBarHeight = if isMobile then 40 else 36,
-			rowHeight = if isMobile then 36 else 28,
-			buttonHeight = if isMobile then 36 else 28,
-			fontSize = if isMobile then 14 else 13,
+			headerHeight = if isMobile then 40 else 36,
+			tabBarHeight = if isMobile then 36 else 32,
+			rowHeight = if isMobile then 32 else 28,
+			buttonHeight = if isMobile then 32 else 28,
+			fontSize = if isMobile then 13 else 13,
 			smallFontSize = 12,
-			codeFontSize = 13,
-			padding = if isMobile then 8 else 12,
+			codeFontSize = 12,
+			padding = 8,
 			gap = 8,
 		}
 	end
@@ -4071,7 +4128,7 @@ __GEMINI_MODULES["Theme"] = function()
 
 	function Theme:AddCorner(parent: any, radius: number?)
 		local c = self._compat:NewInstance("UICorner", parent)
-		c.CornerRadius = self._UDim.new(0, radius or 6)
+		c.CornerRadius = self._UDim.new(0, radius or 10)
 		return c
 	end
 
@@ -4176,7 +4233,7 @@ __GEMINI_MODULES["Theme"] = function()
 		if props.layoutOrder then
 			btn.LayoutOrder = props.layoutOrder
 		end
-		self:AddCorner(btn, props.corner or 6)
+		self:AddCorner(btn, props.corner or 8)
 		if props.stroke ~= false then
 			self:AddStroke(btn)
 		end
@@ -4207,7 +4264,7 @@ __GEMINI_MODULES["Theme"] = function()
 		if props.layoutOrder then
 			box.LayoutOrder = props.layoutOrder
 		end
-		self:AddCorner(box, 6)
+		self:AddCorner(box, 8)
 		self:AddStroke(box)
 		self:AddPadding(box, 8, 4)
 		return box
@@ -4415,7 +4472,7 @@ __GEMINI_MODULES["MarkdownRenderer"] = function()
 					name = "Quote_" .. idx,
 					size = UDim2Lib.new(1, 0, 0, 0),
 					colorKey = "elevated",
-					corner = 4,
+					corner = 8,
 					stroke = true,
 					layoutOrder = idx,
 				})
@@ -4435,7 +4492,7 @@ __GEMINI_MODULES["MarkdownRenderer"] = function()
 					name = "CodeBlock_" .. idx,
 					size = UDim2Lib.new(1, 0, 0, 0),
 					colorKey = "deepest",
-					corner = 8,
+					corner = 12,
 					stroke = true,
 					layoutOrder = idx,
 				})
@@ -4474,7 +4531,7 @@ __GEMINI_MODULES["MarkdownRenderer"] = function()
 					size = UDim2Lib.new(0, 52, 0, 24),
 					textSize = 12,
 					colorKey = "hover",
-					corner = 4,
+					corner = 6,
 					layoutOrder = 1,
 					onClick = function()
 						if opts.onCopy then
@@ -4489,7 +4546,7 @@ __GEMINI_MODULES["MarkdownRenderer"] = function()
 					textSize = 12,
 					colorKey = "primaryFill",
 					textColorKey = "primaryText",
-					corner = 4,
+					corner = 6,
 					stroke = false,
 					layoutOrder = 2,
 					onClick = function()
@@ -4675,7 +4732,7 @@ __GEMINI_MODULES["UIController"] = function()
 			size = UDim2Lib.new(0, profile.windowWidth, 0, profile.windowHeight),
 			position = UDim2Lib.new(0.5, -math.floor(profile.windowWidth / 2), 0.5, -math.floor(profile.windowHeight / 2)),
 			colorKey = "bg",
-			corner = 12,
+			corner = 18,
 			stroke = true,
 		})
 		mainWindow.ClipsDescendants = true
@@ -4702,17 +4759,18 @@ __GEMINI_MODULES["UIController"] = function()
 		self._theme:CreateLabel(headerInner, {
 			name = "Title",
 			text = "Gemini Assistant",
-			size = UDim2Lib.new(0, 148, 1, 0),
-			textSize = 14,
+			size = UDim2Lib.new(0, if profile.isMobile then 116 else 132, 1, 0),
+			textSize = if profile.isMobile then 13 else 14,
 			font = EnumLib.Font.GothamMedium,
 			colorKey = "text",
 		})
 
 		-- Signature status dot + mono model readout
+		local statusStart = if profile.isMobile then 120 else 136
 		local statusWrap = self._theme:CreateFrame(headerInner, {
 			name = "StatusReadout",
-			size = UDim2Lib.new(1, -220, 1, 0),
-			position = UDim2Lib.new(0, 152, 0, 0),
+			size = UDim2Lib.new(1, -(statusStart + 60), 1, 0),
+			position = UDim2Lib.new(0, statusStart, 0, 0),
 			colorKey = "surface",
 		})
 		statusWrap.BackgroundTransparency = 1
@@ -4729,17 +4787,17 @@ __GEMINI_MODULES["UIController"] = function()
 		local statusLabel = self._theme:CreateLabel(statusWrap, {
 			name = "StatusModel",
 			text = tostring(self._settings:Get("model")),
-			size = UDim2Lib.new(1, -16, 1, 0),
-			position = UDim2Lib.new(0, 14, 0, 0),
-			textSize = 12,
+			size = UDim2Lib.new(1, -14, 1, 0),
+			position = UDim2Lib.new(0, 12, 0, 0),
+			textSize = 11,
 			font = EnumLib.Font.Code,
 			colorKey = "textMuted",
 		})
 		self._statusLabel = statusLabel
 
 		local headerControls = self._theme:CreateFrame(headerInner, {
-			size = UDim2Lib.new(0, 64, 1, 0),
-			position = UDim2Lib.new(1, -64, 0, 0),
+			size = UDim2Lib.new(0, 56, 1, 0),
+			position = UDim2Lib.new(1, -56, 0, 0),
 		})
 		headerControls.BackgroundTransparency = 1
 		local hcLayout = self._theme:AddListLayout(headerControls, 4, true)
@@ -4747,9 +4805,9 @@ __GEMINI_MODULES["UIController"] = function()
 
 		local collapseBtn = self._theme:CreateButton(headerControls, {
 			text = "-",
-			size = UDim2Lib.new(0, 28, 0, 28),
+			size = UDim2Lib.new(0, 24, 0, 24),
 			colorKey = "elevated",
-			corner = 6,
+			corner = 8,
 			layoutOrder = 1,
 			onClick = function()
 				self:ToggleCollapsed()
@@ -4759,10 +4817,10 @@ __GEMINI_MODULES["UIController"] = function()
 
 		self._theme:CreateButton(headerControls, {
 			text = "x",
-			size = UDim2Lib.new(0, 28, 0, 28),
+			size = UDim2Lib.new(0, 24, 0, 24),
 			colorKey = "elevated",
 			textColorKey = "textMuted",
-			corner = 6,
+			corner = 8,
 			layoutOrder = 2,
 			onClick = function()
 				self:Destroy()
@@ -4790,15 +4848,15 @@ __GEMINI_MODULES["UIController"] = function()
 		self._tabIndicators = {} :: { [string]: any }
 
 		for idx, tabName in ipairs(TABS) do
-			local tabW = if profile.isMobile then 72 else 92
+			local tabW = if profile.isMobile then 60 else 84
 			local btn = self._theme:CreateButton(tabInner, {
 				name = "Tab_" .. tabName,
 				text = tabName,
 				size = UDim2Lib.new(0, tabW, 1, 0),
-				textSize = profile.fontSize,
+				textSize = if profile.isMobile then 12 else profile.fontSize,
 				colorKey = if tabName == self._activeTab then "elevated" else "surface",
 				textColorKey = if tabName == self._activeTab then "text" else "textMuted",
-				corner = 6,
+				corner = 8,
 				stroke = false,
 				layoutOrder = idx,
 				onClick = function()
@@ -4850,7 +4908,7 @@ __GEMINI_MODULES["UIController"] = function()
 		self._toastLabel.BackgroundTransparency = 1
 		self._toastLabel.Visible = false
 		self._toastLabel.ZIndex = 40
-		self._theme:AddCorner(self._toastLabel, 6)
+		self._theme:AddCorner(self._toastLabel, 10)
 		self._theme:AddStroke(self._toastLabel, "border", 1)
 
 		-- Bind reactive subscriptions
@@ -4992,7 +5050,7 @@ __GEMINI_MODULES["UIController"] = function()
 			size = UDim2Lib.new(0.86, 0, 0.72, 0),
 			position = UDim2Lib.new(0.07, 0, 0.14, 0),
 			colorKey = "surface",
-			corner = 10,
+			corner = 14,
 			stroke = true,
 		})
 		modal.ZIndex = 50
@@ -5033,7 +5091,7 @@ __GEMINI_MODULES["UIController"] = function()
 			size = UDim2Lib.new(0.76, 0, 0, 168),
 			position = UDim2Lib.new(0.12, 0, 0.34, 0),
 			colorKey = "surface",
-			corner = 10,
+			corner = 14,
 			stroke = true,
 		})
 		modal.ZIndex = 60
@@ -5089,7 +5147,7 @@ __GEMINI_MODULES["UIController"] = function()
 		})
 		self._theme:AddListLayout(toolbar, 8, true)
 
-		local searchW = if self._profile.isMobile then -148 else -84
+		local searchW = if self._profile.isMobile then -124 else -72
 		local searchBox = self._theme:CreateTextBox(toolbar, {
 			placeholder = "Search",
 			size = UDim2Lib.new(1, searchW, 1, 0),
@@ -5101,7 +5159,7 @@ __GEMINI_MODULES["UIController"] = function()
 
 		self._theme:CreateButton(toolbar, {
 			text = "Refresh",
-			size = UDim2Lib.new(0, 76, 1, 0),
+			size = UDim2Lib.new(0, 64, 1, 0),
 			layoutOrder = 2,
 			onClick = function()
 				self._explorer:Refresh()
@@ -5113,7 +5171,7 @@ __GEMINI_MODULES["UIController"] = function()
 			local toggleBtn: any
 			toggleBtn = self._theme:CreateButton(toolbar, {
 				text = "Props",
-				size = UDim2Lib.new(0, 56, 1, 0),
+				size = UDim2Lib.new(0, 48, 1, 0),
 				colorKey = "primaryFill",
 				textColorKey = "primaryText",
 				stroke = false,
@@ -5140,7 +5198,7 @@ __GEMINI_MODULES["UIController"] = function()
 			colorKey = "surface",
 			transparency = 0,
 		})
-		self._theme:AddCorner(treeScroll, 8)
+		self._theme:AddCorner(treeScroll, 12)
 		self._theme:AddStroke(treeScroll)
 		self._theme:AddPadding(treeScroll, 4, 4)
 		self._theme:AddListLayout(treeScroll, 4, false)
@@ -5151,7 +5209,7 @@ __GEMINI_MODULES["UIController"] = function()
 			size = if self._profile.isMobile then UDim2Lib.new(1, 0, 1, 0) else UDim2Lib.new(0.52, -4, 1, 0),
 			position = if self._profile.isMobile then UDim2Lib.new(0, 0, 0, 0) else UDim2Lib.new(0.48, 4, 0, 0),
 			colorKey = "surface",
-			corner = 8,
+			corner = 12,
 			stroke = true,
 		})
 		if self._profile.isMobile then
@@ -5269,7 +5327,7 @@ __GEMINI_MODULES["UIController"] = function()
 				name = "TreeRow_" .. idx,
 				size = UDim2Lib.new(1, 0, 0, rowH),
 				colorKey = if isSel then "elevated" else "surface",
-				corner = 4,
+				corner = 8,
 				layoutOrder = idx,
 			})
 			if not isSel then
@@ -5449,7 +5507,7 @@ __GEMINI_MODULES["UIController"] = function()
 
 		self._theme:CreateButton(topBar, {
 			text = if self._profile.isMobile then "Analyze" else "Analyze place",
-			size = UDim2Lib.new(0, if self._profile.isMobile then 68 else 104, 1, 0),
+			size = UDim2Lib.new(0, if self._profile.isMobile then 60 else 96, 1, 0),
 			colorKey = "primaryFill",
 			textColorKey = "primaryText",
 			stroke = false,
@@ -5466,21 +5524,21 @@ __GEMINI_MODULES["UIController"] = function()
 
 		local ctxToggleBtn: any
 		ctxToggleBtn = self._theme:CreateButton(topBar, {
-			text = if self._attachPlaceInChat then "Context: on" else "Context: off",
-			size = UDim2Lib.new(0, if self._profile.isMobile then 84 else 96, 1, 0),
+			text = if self._attachPlaceInChat then "Ctx: on" else "Ctx: off",
+			size = UDim2Lib.new(0, if self._profile.isMobile then 64 else 80, 1, 0),
 			colorKey = "elevated",
 			textColorKey = if self._attachPlaceInChat then "success" else "textMuted",
 			layoutOrder = 2,
 			onClick = function()
 				self._attachPlaceInChat = not self._attachPlaceInChat
-				ctxToggleBtn.Text = if self._attachPlaceInChat then "Context: on" else "Context: off"
+				ctxToggleBtn.Text = if self._attachPlaceInChat then "Ctx: on" else "Ctx: off"
 				ctxToggleBtn.TextColor3 = self._theme:Color(if self._attachPlaceInChat then "success" else "textMuted")
 			end,
 		})
 
 		self._theme:CreateButton(topBar, {
 			text = if self._profile.isMobile then "Retry" else "Regenerate",
-			size = UDim2Lib.new(0, if self._profile.isMobile then 56 else 84, 1, 0),
+			size = UDim2Lib.new(0, if self._profile.isMobile then 48 else 80, 1, 0),
 			layoutOrder = 3,
 			onClick = function()
 				self:_runAsyncAction("Regenerating response", function()
@@ -5491,7 +5549,7 @@ __GEMINI_MODULES["UIController"] = function()
 
 		self._theme:CreateButton(topBar, {
 			text = "Clear",
-			size = UDim2Lib.new(0, 56, 1, 0),
+			size = UDim2Lib.new(0, if self._profile.isMobile then 46 else 52, 1, 0),
 			textColorKey = "textMuted",
 			layoutOrder = 4,
 			onClick = function()
@@ -5511,7 +5569,7 @@ __GEMINI_MODULES["UIController"] = function()
 		})
 
 		local feedTop = chipTop + 24
-		local inputH = 72
+		local inputH = 68
 		local feed = self._theme:CreateScrollingFrame(container, {
 			name = "ChatFeed",
 			size = UDim2Lib.new(1, 0, 1, -(feedTop + inputH + 8)),
@@ -5519,7 +5577,7 @@ __GEMINI_MODULES["UIController"] = function()
 			colorKey = "surface",
 			transparency = 0,
 		})
-		self._theme:AddCorner(feed, 8)
+		self._theme:AddCorner(feed, 12)
 		self._theme:AddStroke(feed)
 		self._theme:AddPadding(feed, 12, 12)
 		self._theme:AddListLayout(feed, 8, false)
@@ -5550,7 +5608,7 @@ __GEMINI_MODULES["UIController"] = function()
 		local attachBtn: any
 		attachBtn = self._theme:CreateButton(sendActions, {
 			text = "+ Editor",
-			size = UDim2Lib.new(1, 0, 0, 32),
+			size = UDim2Lib.new(1, 0, 0, 28),
 			textSize = 12,
 			colorKey = "elevated",
 			textColorKey = "textMuted",
@@ -5619,7 +5677,7 @@ __GEMINI_MODULES["UIController"] = function()
 				name = "Msg_" .. idx,
 				size = UDim2Lib.new(1, 0, 0, 0),
 				colorKey = if isUser then "userBubble" else "deepest",
-				corner = 8,
+				corner = 12,
 				stroke = true,
 				layoutOrder = idx,
 			})
@@ -5690,10 +5748,12 @@ __GEMINI_MODULES["UIController"] = function()
 		})
 		self._theme:AddListLayout(fileBar, 4, true)
 
+		local fileBtnW = if self._profile.isMobile then 36 else 44
+		local fileBtnsReserve = (fileBtnW * 5) + (4 * 5)
 		local nameBox = self._theme:CreateTextBox(fileBar, {
 			text = self._editor:GetScriptName(),
 			placeholder = "script.luau",
-			size = UDim2Lib.new(1, -244, 1, 0),
+			size = UDim2Lib.new(1, -fileBtnsReserve, 1, 0),
 			font = EnumLib.Font.Code,
 			layoutOrder = 1,
 		})
@@ -5709,18 +5769,18 @@ __GEMINI_MODULES["UIController"] = function()
 				textColorKey = textColorKey,
 				stroke = stroke,
 				textSize = 12,
-				corner = 6,
+				corner = 8,
 				layoutOrder = order,
 				onClick = cb,
 			})
 		end
 
-		addBarBtn(fileBar, "Save", 44, "elevated", "text", true, 2, function()
+		addBarBtn(fileBar, "Save", fileBtnW, "elevated", "text", true, 2, function()
 			self._editor:SetScriptName(nameBox.Text)
 			local ok, pathOrErr = self._editor:Save(nameBox.Text)
 			self:ShowToast(if ok then ("Saved " .. pathOrErr) else pathOrErr)
 		end)
-		addBarBtn(fileBar, "Load", 44, "elevated", "text", true, 3, function()
+		addBarBtn(fileBar, "Load", fileBtnW, "elevated", "text", true, 3, function()
 			local saved = self._editor:ListSaved()
 			if #saved == 0 then
 				self:ShowToast("No saved scripts")
@@ -5741,17 +5801,17 @@ __GEMINI_MODULES["UIController"] = function()
 				self:_showSavedScriptsModal(saved, nameBox)
 			end
 		end)
-		addBarBtn(fileBar, "Undo", 44, "elevated", "text", true, 4, function()
+		addBarBtn(fileBar, "Undo", fileBtnW, "elevated", "text", true, 4, function()
 			if self._editor:Undo() then
 				self:ShowToast("Undone")
 			else
 				self:ShowToast("Nothing to undo")
 			end
 		end)
-		addBarBtn(fileBar, "Copy", 44, "elevated", "text", true, 5, function()
+		addBarBtn(fileBar, "Copy", fileBtnW, "elevated", "text", true, 5, function()
 			self:CopyTextWithFallback(self._editor:GetText(), "script")
 		end)
-		addBarBtn(fileBar, "Find", 44, "elevated", "text", true, 6, function()
+		addBarBtn(fileBar, "Find", fileBtnW, "elevated", "text", true, 6, function()
 			self._findVisible = not self._findVisible
 			self._findBar.Visible = self._findVisible
 			self:_updateEditorCanvasLayout()
@@ -5767,33 +5827,33 @@ __GEMINI_MODULES["UIController"] = function()
 		})
 		self._theme:AddListLayout(aiBar, 4, true)
 
-		addBarBtn(aiBar, "Ask AI", 64, "primaryFill", "primaryText", false, 1, function()
+		addBarBtn(aiBar, "Ask AI", if self._profile.isMobile then 52 else 60, "primaryFill", "primaryText", false, 1, function()
 			local sel = self._editor:GetSelectedOrContextFragment()
 			self:_runAsyncAction("Analyzing fragment", function()
 				local res = self._codeGen:ExplainCode(sel.fragment, self._editor:GetText())
 				self:_showAiEditorResult(if sel.isSelection then "Ask AI · Selection" else "Ask AI · Context", res)
 			end)
 		end)
-		addBarBtn(aiBar, "Fix", 44, "elevated", "text", true, 2, function()
+		addBarBtn(aiBar, "Fix", if self._profile.isMobile then 36 else 42, "elevated", "text", true, 2, function()
 			self:_runAsyncAction("Fixing script", function()
 				local res = self._codeGen:FixScript(self._editor:GetText())
 				self:_showAiEditorResult("Fix suggestion", res)
 			end)
 		end)
-		addBarBtn(aiBar, "Optimize", 68, "elevated", "text", true, 3, function()
+		addBarBtn(aiBar, if self._profile.isMobile then "Opt" else "Optimize", if self._profile.isMobile then 40 else 64, "elevated", "text", true, 3, function()
 			self:_runAsyncAction("Optimizing script", function()
 				local res = self._codeGen:OptimizeScript(self._editor:GetText())
 				self:_showAiEditorResult("Optimization", res)
 			end)
 		end)
-		addBarBtn(aiBar, "Check", 52, "elevated", "textMuted", true, 4, function()
+		addBarBtn(aiBar, "Check", if self._profile.isMobile then 46 else 52, "elevated", "textMuted", true, 4, function()
 			local okSyn, synErr = self._editor:CheckSyntax()
 			self._editorOutput.Text = if okSyn
 				then "Syntax check passed"
 				else ("Syntax error: " .. tostring(synErr))
 			self:ShowToast(if okSyn then "Syntax ok" else "Syntax error")
 		end)
-		addBarBtn(aiBar, "Run", 48, "elevated", "warning", true, 5, function()
+		addBarBtn(aiBar, "Run", if self._profile.isMobile then 40 else 46, "elevated", "warning", true, 5, function()
 			local execFn = function()
 				local res = self._editor:ExecuteManual(true)
 				local lines = table.clone(res.output)
@@ -5902,7 +5962,7 @@ __GEMINI_MODULES["UIController"] = function()
 			colorKey = "deepest",
 			transparency = 0,
 		})
-		self._theme:AddCorner(editorBox, 8)
+		self._theme:AddCorner(editorBox, 12)
 		self._theme:AddStroke(editorBox)
 		self._editorBox = editorBox
 		self._editorFindTop = findTop
@@ -5980,7 +6040,7 @@ __GEMINI_MODULES["UIController"] = function()
 			size = UDim2Lib.new(1, 0, 0, 64),
 			position = UDim2Lib.new(0, 0, 1, -64),
 			colorKey = "surface",
-			corner = 8,
+			corner = 12,
 			stroke = true,
 		})
 		self._theme:AddPadding(bottomWrap, 8, 4)
@@ -6055,7 +6115,7 @@ __GEMINI_MODULES["UIController"] = function()
 			size = UDim2Lib.new(0.76, 0, 0.68, 0),
 			position = UDim2Lib.new(0.12, 0, 0.16, 0),
 			colorKey = "surface",
-			corner = 10,
+			corner = 14,
 			stroke = true,
 		})
 		modal.ZIndex = 55
@@ -6271,7 +6331,7 @@ __GEMINI_MODULES["UIController"] = function()
 			name = "ModelList",
 			size = UDim2Lib.new(1, 0, 0, 0),
 			colorKey = "surface",
-			corner = 8,
+			corner = 12,
 			stroke = true,
 			layoutOrder = order,
 		})
@@ -6360,6 +6420,7 @@ __GEMINI_MODULES["UIController"] = function()
 		addNumericSetting("Context budget (chars)", "maxContextChars")
 		addNumericSetting("Max tree depth", "maxTreeDepth")
 		addToggleSetting("Include client script sources", "includeScriptSources")
+		addToggleSetting("Auto-switch model on 503 overload", "autoFallbackOnOverload")
 		addToggleSetting("Confirm before running code", "confirmBeforeRun")
 
 		-- Diagnostics
@@ -6375,7 +6436,7 @@ __GEMINI_MODULES["UIController"] = function()
 		local diagBox = self._theme:CreateFrame(scroll, {
 			size = UDim2Lib.new(1, 0, 0, 0),
 			colorKey = "deepest",
-			corner = 8,
+			corner = 12,
 			stroke = true,
 			layoutOrder = order,
 		})
@@ -6420,7 +6481,7 @@ __GEMINI_MODULES["UIController"] = function()
 				name = "ModelRow_" .. i,
 				size = UDim2Lib.new(1, 0, 0, rowH),
 				colorKey = if isSel then "elevated" else "surface",
-				corner = 6,
+				corner = 8,
 				layoutOrder = i,
 			})
 			if not isSel then

@@ -14,12 +14,19 @@ export type GeminiResult = {
 		totalTokens: number,
 	}?,
 	model: string?,
+	fallbackFrom: string?,
 }
 
 local GeminiClient = {}
 GeminiClient.__index = GeminiClient
 
 local BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+local OVERLOAD_FALLBACK_CHAIN = {
+	"gemini-4-hydrogen",
+	"gemini-3.8-flash",
+	"gemini-4-argon",
+}
 
 local RETRYABLE_STATUS: { [number]: boolean } = {
 	[408] = true,
@@ -63,6 +70,13 @@ function GeminiClient:_extractErrorMessage(resp: any, apiKey: string): string
 			local status = tostring(errObj.status or "")
 			local msg = tostring(errObj.message or "Unknown API error")
 			return sanitizeSecret(string.format("Gemini API Error (%s %s): %s", tostring(code), status, msg), apiKey)
+		end
+		-- Strip HTML error pages cleanly if proxy/gateway returned HTML 503
+		if not string.find(bodyStr, "<html", 1, true) and not string.find(bodyStr, "<!DOCTYPE", 1, true) then
+			local trimmed = string.gsub(string.sub(bodyStr, 1, 220), "%s+", " ")
+			if trimmed ~= "" then
+				return sanitizeSecret(string.format("HTTP %s: %s", tostring(resp.StatusCode), trimmed), apiKey)
+			end
 		end
 	end
 	local fallback = resp.Error or resp.StatusMessage or ("HTTP " .. tostring(resp.StatusCode))
@@ -197,39 +211,51 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 		}
 	end
 
-	local maxAttempts = 3
+	local originalModel = cleanModel
+	local maxPrimaryAttempts = 3
 	local lastResult: GeminiResult = { ok = false, error = "Unknown error", model = cleanModel }
 	local used404Fallback = false
+	local triedModels: { [string]: boolean } = { [cleanModel] = true }
 
-	for attempt = 1, maxAttempts do
+	local function sendOnce(targetModel: string, targetUrl: string, targetBody: string): (boolean, GeminiResult, number)
 		local resp = self._compat:HttpRequest({
-			Url = url,
+			Url = targetUrl,
 			Method = "POST",
 			Headers = {
 				["Content-Type"] = "application/json",
 				["x-goog-api-key"] = apiKey,
 			},
-			Body = bodyJson,
+			Body = targetBody,
 			TimeoutSeconds = cfg.requestTimeoutSec or 30,
 		})
-
 		if resp.Success then
-			local parsed = self:_parseGenerateResponse(resp.Body, cleanModel, apiKey)
+			local parsed = self:_parseGenerateResponse(resp.Body, targetModel, apiKey)
 			parsed.statusCode = resp.StatusCode
-			return parsed
+			if targetModel ~= originalModel then
+				parsed.fallbackFrom = originalModel
+			end
+			return true, parsed, resp.StatusCode or 200
 		end
-
 		local errMsg: string = self:_extractErrorMessage(resp, apiKey)
-		lastResult = {
+		local sc: number = resp.StatusCode or 0
+		return false, {
 			ok = false,
 			error = errMsg,
-			statusCode = resp.StatusCode,
-			model = cleanModel,
-		}
+			statusCode = sc,
+			model = targetModel,
+		}, sc
+	end
 
-		local statusCode: number = resp.StatusCode or 0
+	for attempt = 1, maxPrimaryAttempts do
+		local okCall, res, statusCode = sendOnce(cleanModel, url, bodyJson)
+		if okCall then
+			return res
+		end
+		lastResult = res
+		local errMsg = tostring(res.error or "")
+
 		-- Auto-recover once if Google returns 404 suggesting a newer model (e.g. gemini-2.5-flash -> gemini-3.8-flash)
-		if statusCode == 404 and not used404Fallback and attempt < maxAttempts then
+		if statusCode == 404 and not used404Fallback and attempt < maxPrimaryAttempts then
 			local matchedModel: any = string.match(errMsg, "use%s+models/([%w%._%-]+)")
 			local suggested: string? = if type(matchedModel) == "string" then matchedModel else nil
 			if not suggested and cleanModel ~= "gemini-3.8-flash" then
@@ -238,6 +264,7 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 			if suggested and suggested ~= cleanModel then
 				used404Fallback = true
 				cleanModel = suggested :: string
+				triedModels[cleanModel] = true
 				if opts.model == nil then
 					self._settings:Set("model", cleanModel)
 				end
@@ -250,11 +277,36 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 			end
 		end
 
-		if RETRYABLE_STATUS[statusCode] and attempt < maxAttempts then
-			local backoff = attempt * 1.0
+		if RETRYABLE_STATUS[statusCode] and attempt < maxPrimaryAttempts then
+			local backoff = if statusCode == 503 then (attempt * 1.4) else (attempt * 1.0)
 			self._compat:Wait(backoff)
 		else
 			break
+		end
+	end
+
+	-- If server returned 503 (high demand / overloaded) after retries, try healthy fallback models
+	if lastResult.statusCode == 503 and cfg.autoFallbackOnOverload ~= false and opts.model == nil then
+		local fallbackCount = 0
+		for _, candidate in ipairs(OVERLOAD_FALLBACK_CHAIN) do
+			if not triedModels[candidate] and fallbackCount < 2 then
+				triedModels[candidate] = true
+				fallbackCount += 1
+				local okFbEnc, fbBody, fbUrl = buildBody(candidate)
+				if okFbEnc then
+					local okFb, fbRes = sendOnce(candidate, fbUrl, fbBody)
+					if okFb then
+						return fbRes
+					end
+					lastResult = fbRes
+				end
+			end
+		end
+		if lastResult.statusCode == 503 then
+			lastResult.error = string.format(
+				"Gemini API Error (503 UNAVAILABLE): %s and fallback models are temporarily overloaded. Retry shortly or switch model in Settings.",
+				originalModel
+			)
 		end
 	end
 
