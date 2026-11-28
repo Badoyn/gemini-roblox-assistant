@@ -166,25 +166,29 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 	end
 
 	local opts: { model: string?, systemPrompt: string?, temperature: number?, maxOutputTokens: number? } = (options or {}) :: any
-	local model = opts.model or cfg.model or "gemini-2.5-flash"
+	local model = opts.model or cfg.model or "gemini-3.8-flash"
 	local cleanModel = string.gsub(model, "^models/", "")
-	local url = string.format("%s/models/%s:generateContent", BASE_URL, urlEncodeSegment(cleanModel))
 
-	local sysPrompt = if opts.systemPrompt ~= nil then opts.systemPrompt else cfg.systemPrompt
-	local payload: { [string]: any } = {
-		contents = contents,
-		generationConfig = {
-			temperature = if opts.temperature ~= nil then opts.temperature else cfg.temperature,
-			maxOutputTokens = if opts.maxOutputTokens ~= nil then opts.maxOutputTokens else cfg.maxOutputTokens,
-		},
-	}
-	if type(sysPrompt) == "string" and sysPrompt ~= "" then
-		payload.systemInstruction = {
-			parts = { { text = sysPrompt } },
+	local function buildBody(targetModel: string): (boolean, string, string)
+		local url = string.format("%s/models/%s:generateContent", BASE_URL, urlEncodeSegment(targetModel))
+		local sysPrompt = if opts.systemPrompt ~= nil then opts.systemPrompt else cfg.systemPrompt
+		local payload: { [string]: any } = {
+			contents = contents,
+			generationConfig = {
+				temperature = if opts.temperature ~= nil then opts.temperature else cfg.temperature,
+				maxOutputTokens = if opts.maxOutputTokens ~= nil then opts.maxOutputTokens else cfg.maxOutputTokens,
+			},
 		}
+		if type(sysPrompt) == "string" and sysPrompt ~= "" then
+			payload.systemInstruction = {
+				parts = { { text = sysPrompt } },
+			}
+		end
+		local okEnc, bodyJson = self._compat:JsonEncode(payload)
+		return okEnc, bodyJson, url
 	end
 
-	local okEnc, bodyJson = self._compat:JsonEncode(payload)
+	local okEnc, bodyJson, url = buildBody(cleanModel)
 	if not okEnc then
 		return {
 			ok = false,
@@ -195,6 +199,7 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 
 	local maxAttempts = 3
 	local lastResult: GeminiResult = { ok = false, error = "Unknown error", model = cleanModel }
+	local used404Fallback = false
 
 	for attempt = 1, maxAttempts do
 		local resp = self._compat:HttpRequest({
@@ -214,7 +219,7 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 			return parsed
 		end
 
-		local errMsg = self:_extractErrorMessage(resp, apiKey)
+		local errMsg: string = self:_extractErrorMessage(resp, apiKey)
 		lastResult = {
 			ok = false,
 			error = errMsg,
@@ -223,6 +228,28 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 		}
 
 		local statusCode: number = resp.StatusCode or 0
+		-- Auto-recover once if Google returns 404 suggesting a newer model (e.g. gemini-2.5-flash -> gemini-3.8-flash)
+		if statusCode == 404 and not used404Fallback and attempt < maxAttempts then
+			local matchedModel: any = string.match(errMsg, "use%s+models/([%w%._%-]+)")
+			local suggested: string? = if type(matchedModel) == "string" then matchedModel else nil
+			if not suggested and cleanModel ~= "gemini-3.8-flash" then
+				suggested = "gemini-3.8-flash"
+			end
+			if suggested and suggested ~= cleanModel then
+				used404Fallback = true
+				cleanModel = suggested :: string
+				if opts.model == nil then
+					self._settings:Set("model", cleanModel)
+				end
+				local okNewEnc, newBody, newUrl = buildBody(cleanModel)
+				if okNewEnc then
+					bodyJson = newBody
+					url = newUrl
+					continue
+				end
+			end
+		end
+
 		if RETRYABLE_STATUS[statusCode] and attempt < maxAttempts then
 			local backoff = attempt * 1.0
 			self._compat:Wait(backoff)

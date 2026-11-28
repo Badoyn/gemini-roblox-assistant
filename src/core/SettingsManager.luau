@@ -21,10 +21,26 @@ local SettingsManager = {}
 SettingsManager.__index = SettingsManager
 
 SettingsManager.DEFAULT_MODELS = {
-	"gemini-2.5-flash",
-	"gemini-2.5-pro",
-	"gemini-2.5-flash-lite",
-	"gemini-2.0-flash",
+	"gemini-3.8-flash",
+	"gemini-4-hydrogen",
+	"gemini-4-argon",
+	"gemini-4-neon",
+	"gemini-4-carbon",
+}
+
+SettingsManager.MODEL_DESCRIPTIONS = {
+	["gemini-3.8-flash"] = "Default · Fast coding & Place analysis",
+	["gemini-4-hydrogen"] = "Gemini 4 · Fast daily coding & agents",
+	["gemini-4-argon"] = "Gemini 4 · Multi-step reasoning",
+	["gemini-4-neon"] = "Gemini 4 · Software engineering",
+	["gemini-4-carbon"] = "Gemini 4 · Flagship deep reasoning",
+}
+
+local DEPRECATED_MODEL_MIGRATIONS: { [string]: string } = {
+	["gemini-2.5-flash"] = "gemini-3.8-flash",
+	["gemini-2.0-flash"] = "gemini-3.8-flash",
+	["gemini-2.5-flash-lite"] = "gemini-4-hydrogen",
+	["gemini-2.5-pro"] = "gemini-4-carbon",
 }
 
 SettingsManager.DEFAULT_SYSTEM_PROMPT = [[You are an expert Roblox Luau developer integrated directly inside a Roblox client assistant.
@@ -40,7 +56,7 @@ local CONFIG_PATH = "GeminiAssistant/settings.json"
 local function cloneDefaults(): SettingsData
 	return {
 		apiKey = "",
-		model = "gemini-2.5-flash",
+		model = "gemini-3.8-flash",
 		temperature = 0.3,
 		maxOutputTokens = 4096,
 		maxContextChars = 18000,
@@ -81,7 +97,9 @@ function SettingsManager:_sanitizeAndApply(raw: { [string]: any })
 		self._data.apiKey = (string.gsub(raw.apiKey, "^%s*(.-)%s*$", "%1"))
 	end
 	if type(raw.model) == "string" and raw.model ~= "" then
-		self._data.model = (string.gsub(raw.model, "^%s*(.-)%s*$", "%1"))
+		local cleanModel = (string.gsub(raw.model, "^%s*(.-)%s*$", "%1"))
+		cleanModel = (string.gsub(cleanModel, "^models/", ""))
+		self._data.model = DEPRECATED_MODEL_MIGRATIONS[cleanModel] or cleanModel
 	else
 		self._data.model = defaults.model
 	end
@@ -195,6 +213,7 @@ function SettingsManager:SetAvailableModels(models: { string })
 		return
 	end
 	self._availableModels = table.clone(models)
+	self:_notify()
 end
 
 function SettingsManager:GetAvailableModels(): { string }

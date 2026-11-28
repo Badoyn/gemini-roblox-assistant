@@ -1,6 +1,6 @@
 --!strict
 -- MarkdownRenderer: Parses Gemini Markdown responses into structured blocks and renders them
--- into native Roblox RichText labels and interactive Code Block cards (Copy / To Editor).
+-- with unslopped 4px spacing, nested radii, quiet mono headers, and interactive code actions.
 
 export type MarkdownBlock = {
 	kind: "heading" | "paragraph" | "bullet" | "quote" | "codeblock",
@@ -20,24 +20,21 @@ local function escapeXml(s: string): string
 end
 
 function MarkdownRenderer.FormatInlineRichText(raw: string): string
-	-- First protect inline code spans so asterisks inside code aren't treated as bold/italic
 	local tokens: { [string]: string } = {}
 	local placeholderIdx = 0
 
 	local withCodePlaceholders = string.gsub(raw, "`([^`]+)`", function(codeText: string): string
 		placeholderIdx += 1
 		local key = string.format("\1CODE%d\2", placeholderIdx)
-		tokens[key] = string.format('<font face="Code" color="#79C0FF">%s</font>', escapeXml(codeText))
+		tokens[key] = string.format('<font face="Code" color="#93C5FD">%s</font>', escapeXml(codeText))
 		return key
 	end)
 
 	local escaped = escapeXml(withCodePlaceholders)
-	-- Bold **...**
 	escaped = string.gsub(escaped, "%*%*(.-)%*%*", "<b>%1</b>")
-	-- Italic *...*
-	escaped = string.gsub(escaped, "%*([^%*]+)%*", "<i>%1</i>")
+	-- Avoid italic emphasis per typography pass; keep emphasis clean
+	escaped = string.gsub(escaped, "%*([^%*]+)%*", "%1")
 
-	-- Restore inline code spans
 	local restored = string.gsub(escaped, "\1CODE%d+\2", function(key: string): string
 		return tokens[key] or key
 	end)
@@ -154,12 +151,13 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 
 	for idx, block in ipairs(blocks) do
 		if block.kind == "heading" then
-			local hSize = if block.level == 1 then (baseSize + 4) elseif block.level == 2 then (baseSize + 2) else (baseSize + 1)
+			local hSize = if block.level == 1 then (baseSize + 3) elseif block.level == 2 then (baseSize + 2) else (baseSize + 1)
 			local lbl = theme:CreateLabel(parent, {
 				name = "Heading_" .. idx,
-				text = "<b>" .. MarkdownRenderer.FormatInlineRichText(block.text) .. "</b>",
+				text = MarkdownRenderer.FormatInlineRichText(block.text),
 				size = UDim2Lib.new(1, 0, 0, 0),
 				textSize = hSize,
+				font = EnumLib.Font.GothamMedium,
 				colorKey = "text",
 				wrapped = true,
 				richText = true,
@@ -188,9 +186,9 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 				layoutOrder = idx,
 			})
 			qFrame.AutomaticSize = EnumLib.AutomaticSize.Y
-			theme:AddPadding(qFrame, 8, 5)
+			theme:AddPadding(qFrame, 8, 8)
 			local lbl = theme:CreateLabel(qFrame, {
-				text = "<i>" .. MarkdownRenderer.FormatInlineRichText(block.text) .. "</i>",
+				text = MarkdownRenderer.FormatInlineRichText(block.text),
 				size = UDim2Lib.new(1, 0, 0, 0),
 				textSize = baseSize,
 				colorKey = "textMuted",
@@ -202,28 +200,30 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 			local card = theme:CreateFrame(parent, {
 				name = "CodeBlock_" .. idx,
 				size = UDim2Lib.new(1, 0, 0, 0),
-				colorKey = "codeBg",
-				corner = 6,
+				colorKey = "deepest",
+				corner = 8,
 				stroke = true,
 				layoutOrder = idx,
 			})
 			card.AutomaticSize = EnumLib.AutomaticSize.Y
+			card.ClipsDescendants = true
 			theme:AddListLayout(card, 0, false)
 
 			local header = theme:CreateFrame(card, {
 				name = "CodeHeader",
-				size = UDim2Lib.new(1, 0, 0, 26),
+				size = UDim2Lib.new(1, 0, 0, 32),
 				colorKey = "elevated",
 				corner = 0,
 				stroke = false,
 				layoutOrder = 1,
 			})
-			theme:AddPadding(header, 8, 2)
+			theme:AddPadding(header, 8, 4)
 			theme:CreateLabel(header, {
-				text = string.upper(block.language or "luau"),
+				text = string.lower(block.language or "luau"),
 				size = UDim2Lib.new(0.4, 0, 1, 0),
-				textSize = 11,
-				colorKey = "textMuted",
+				textSize = 12,
+				font = EnumLib.Font.Code,
+				colorKey = "textDim",
 			})
 
 			local actionBar = theme:CreateFrame(header, {
@@ -232,14 +232,15 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 				colorKey = "elevated",
 			})
 			actionBar.BackgroundTransparency = 1
-			local hl = theme:AddListLayout(actionBar, 6, true)
+			local hl = theme:AddListLayout(actionBar, 4, true)
 			hl.HorizontalAlignment = EnumLib.HorizontalAlignment.Right
 
 			theme:CreateButton(actionBar, {
 				text = "Copy",
-				size = UDim2Lib.new(0, 52, 0, 20),
-				textSize = 11,
+				size = UDim2Lib.new(0, 52, 0, 24),
+				textSize = 12,
 				colorKey = "hover",
+				corner = 4,
 				layoutOrder = 1,
 				onClick = function()
 					if opts.onCopy then
@@ -249,10 +250,13 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 			})
 
 			theme:CreateButton(actionBar, {
-				text = "To Editor",
-				size = UDim2Lib.new(0, 74, 0, 20),
-				textSize = 11,
-				colorKey = "accent",
+				text = "Insert",
+				size = UDim2Lib.new(0, 56, 0, 24),
+				textSize = 12,
+				colorKey = "primaryFill",
+				textColorKey = "primaryText",
+				corner = 4,
+				stroke = false,
 				layoutOrder = 2,
 				onClick = function()
 					if opts.onInsertToEditor then
@@ -263,12 +267,12 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 
 			local bodyWrap = theme:CreateFrame(card, {
 				size = UDim2Lib.new(1, 0, 0, 0),
-				colorKey = "codeBg",
+				colorKey = "deepest",
 				layoutOrder = 2,
 			})
 			bodyWrap.AutomaticSize = EnumLib.AutomaticSize.Y
 			bodyWrap.BackgroundTransparency = 1
-			theme:AddPadding(bodyWrap, 8, 6)
+			theme:AddPadding(bodyWrap, 12, 8)
 
 			local renderedCode = if self._highlighter and (block.language == "lua" or block.language == "luau" or block.language == "")
 				then self._highlighter(block.text)
@@ -277,7 +281,7 @@ function MarkdownRenderer:RenderInto(parent: any, markdown: string, callbacks: {
 			local codeLbl = theme:CreateLabel(bodyWrap, {
 				text = renderedCode,
 				size = UDim2Lib.new(1, 0, 0, 0),
-				textSize = math.max(12, baseSize - 1),
+				textSize = 12,
 				font = EnumLib.Font.Code,
 				wrapped = true,
 				richText = true,

@@ -110,9 +110,16 @@ test("SettingsManager persistence, clamping, and API key masking", function()
 
 	assertEq(settings:GetMaskedApiKey(), "(not set)", "masked empty key")
 	settings:Set("apiKey", "AIzaSyTestSecretKey123456")
+	assertEq(settings:Get("model"), "gemini-3.8-flash", "default updated to gemini-3.8-flash")
+	assertTrue(table.find(settings:GetAvailableModels(), "gemini-4-hydrogen") ~= nil, "includes gemini-4-hydrogen")
+	assertTrue(table.find(settings:GetAvailableModels(), "gemini-4-carbon") ~= nil, "includes gemini-4-carbon")
 	assertTrue(settings:HasApiKey(), "has api key")
 	assertTrue(not string.find(settings:GetMaskedApiKey(), "TestSecret", 1, true), "key masked")
 	assertTrue(not string.find(settings:ExportSafeJson(), "AIzaSyTestSecretKey", 1, true), "safe export redacts key")
+
+	-- Simulate deprecated saved model migrating cleanly on load
+	settings:Set("model", "gemini-2.5-flash")
+	assertEq(settings:Get("model"), "gemini-3.8-flash", "deprecated gemini-2.5-flash auto-migrated")
 
 	settings:Update({ temperature = 9.0, maxContextChars = 500 })
 	assertEq(settings:Get("temperature"), 2.0, "temperature clamped to 2.0")
@@ -197,6 +204,38 @@ test("GeminiClient returns honest error when HTTP is unavailable or key missing"
 	local res = client:GenerateContent({ { role = "user", parts = { { text = "Hi" } } } })
 	assertTrue(not res.ok, "fails cleanly")
 	assertTrue(string.find(res.error, "HTTP requests unavailable", 1, true) ~= nil, "clear http error")
+end)
+
+test("GeminiClient auto-recovers once on 404 suggesting replacement model", function()
+	local seenUrls = {}
+	local mock = RobloxMock.BuildEnvironment("full_unc", {
+		httpHandler = function(req)
+			table.insert(seenUrls, req.Url)
+			if #seenUrls == 1 then
+				return {
+					Success = false,
+					StatusCode = 404,
+					StatusMessage = "Not Found",
+					Body = '{"error":{"code":404,"status":"NOT_FOUND","message":"This model models/gemini-old-alias is no longer available. Please update your code to use models/gemini-3.8-flash for the latest features."}}',
+				}
+			end
+			return {
+				Success = true,
+				StatusCode = 200,
+				Body = '{"candidates":[{"content":{"parts":[{"text":"Recovered with 3.8"}]},"finishReason":"STOP"}]}',
+			}
+		end,
+	})
+	local compat = CompatibilityLayer.new(mock.env)
+	local settings = SettingsManager.new(compat)
+	settings:Set("apiKey", "AIzaSyValidMockKey12345")
+	settings:Set("model", "gemini-old-alias")
+	local client = GeminiClient.new(compat, settings)
+
+	local res = client:GenerateContent({ { role = "user", parts = { { text = "Hello" } } } })
+	assertTrue(res.ok and res.text == "Recovered with 3.8", "auto-recovered from 404 hint")
+	assertEq(settings:Get("model"), "gemini-3.8-flash", "persisted suggested replacement model")
+	assertEq(#seenUrls, 2, "retried with replacement model")
 end)
 
 -- 4. ContextAnalyzer tests
