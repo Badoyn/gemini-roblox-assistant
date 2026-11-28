@@ -20,6 +20,7 @@ __GEMINI_MODULES["CompatibilityLayer"] = function()
 		Headers: { [string]: string }?,
 		Body: string?,
 		TimeoutSeconds: number?,
+		UseTimeoutGuard: boolean?,
 	}
 
 	type HttpResponse = {
@@ -689,14 +690,15 @@ __GEMINI_MODULES["CompatibilityLayer"] = function()
 			Body = options.Body,
 		}
 
-		local timeoutSec = options.TimeoutSeconds or 30
+		local timeoutSec = options.TimeoutSeconds or 60
 		local done = false
 		local okCall = false
 		local rawResp: any = nil
 
-		-- If task.spawn/wait exist, guard against executors that hang indefinitely
+		-- Run executor HTTP directly on caller coroutine by default so executors whose request()
+		-- C hook binds/yields the calling thread do not stall inside a nested task.spawn wrapper.
 		local taskLib = self:_getGlobal("task")
-		if type(taskLib) == "table" and type(taskLib.spawn) == "function" and type(taskLib.wait) == "function" then
+		if options.UseTimeoutGuard == true and type(taskLib) == "table" and type(taskLib.spawn) == "function" and type(taskLib.wait) == "function" then
 			taskLib.spawn(function()
 				okCall, rawResp = pcall(httpFn, payload)
 				done = true
@@ -1010,7 +1012,9 @@ __GEMINI_MODULES["SettingsManager"] = function()
 		autoAttachContext: boolean,
 		autoFallbackOnOverload: boolean,
 		confirmBeforeRun: boolean,
+		thinkingMode: string,
 		requestTimeoutSec: number,
+		useHttpTimeoutGuard: boolean,
 		systemPrompt: string,
 		uiScale: number,
 	}
@@ -1064,7 +1068,9 @@ __GEMINI_MODULES["SettingsManager"] = function()
 			autoAttachContext = false,
 			autoFallbackOnOverload = true,
 			confirmBeforeRun = true,
-			requestTimeoutSec = 30,
+			thinkingMode = "fast",
+			requestTimeoutSec = 60,
+			useHttpTimeoutGuard = false,
 			systemPrompt = SettingsManager.DEFAULT_SYSTEM_PROMPT,
 			uiScale = 1.0,
 		}
@@ -1129,8 +1135,14 @@ __GEMINI_MODULES["SettingsManager"] = function()
 		if type(raw.confirmBeforeRun) == "boolean" then
 			self._data.confirmBeforeRun = raw.confirmBeforeRun
 		end
+		if type(raw.thinkingMode) == "string" and (raw.thinkingMode == "fast" or raw.thinkingMode == "balanced" or raw.thinkingMode == "deep") then
+			self._data.thinkingMode = raw.thinkingMode
+		end
 		if type(raw.requestTimeoutSec) == "number" then
-			self._data.requestTimeoutSec = math.floor(clamp(raw.requestTimeoutSec, 5, 120))
+			self._data.requestTimeoutSec = math.floor(clamp(raw.requestTimeoutSec, 5, 180))
+		end
+		if type(raw.useHttpTimeoutGuard) == "boolean" then
+			self._data.useHttpTimeoutGuard = raw.useHttpTimeoutGuard
 		end
 		if type(raw.systemPrompt) == "string" and raw.systemPrompt ~= "" then
 			self._data.systemPrompt = raw.systemPrompt
@@ -1543,6 +1555,25 @@ __GEMINI_MODULES["GeminiClient"] = function()
 		[504] = true,
 	}
 
+	local function buildThinkingConfig(targetModel: string, thinkingMode: string): { [string]: any }?
+		if string.match(targetModel, "^gemini%-4") ~= nil then
+			if thinkingMode == "fast" then
+				return { thinkingLevel = "low" }
+			elseif thinkingMode == "balanced" then
+				return { thinkingLevel = "medium" }
+			elseif thinkingMode == "deep" then
+				return { thinkingLevel = "high" }
+			end
+		elseif string.match(targetModel, "^gemini%-3") ~= nil then
+			if thinkingMode == "fast" then
+				return { thinkingBudget = 1024 }
+			elseif thinkingMode == "balanced" then
+				return { thinkingBudget = 4096 }
+			end
+		end
+		return nil
+	end
+
 	local function sanitizeSecret(text: string, apiKey: string): string
 		local out = text
 		if apiKey ~= "" then
@@ -1688,16 +1719,24 @@ __GEMINI_MODULES["GeminiClient"] = function()
 		local opts: { model: string?, systemPrompt: string?, temperature: number?, maxOutputTokens: number? } = (options or {}) :: any
 		local model = opts.model or cfg.model or "gemini-3.8-flash"
 		local cleanModel = string.gsub(model, "^models/", "")
+		local thinkingMode = cfg.thinkingMode or "fast"
 
-		local function buildBody(targetModel: string): (boolean, string, string)
+		local function buildBody(targetModel: string, includeThinking: boolean?): (boolean, string, string)
 			local url = string.format("%s/models/%s:generateContent", BASE_URL, urlEncodeSegment(targetModel))
 			local sysPrompt = if opts.systemPrompt ~= nil then opts.systemPrompt else cfg.systemPrompt
+			local genConfig: { [string]: any } = {
+				temperature = if opts.temperature ~= nil then opts.temperature else cfg.temperature,
+				maxOutputTokens = if opts.maxOutputTokens ~= nil then opts.maxOutputTokens else cfg.maxOutputTokens,
+			}
+			if includeThinking ~= false then
+				local tc = buildThinkingConfig(targetModel, thinkingMode)
+				if tc then
+					genConfig.thinkingConfig = tc
+				end
+			end
 			local payload: { [string]: any } = {
 				contents = contents,
-				generationConfig = {
-					temperature = if opts.temperature ~= nil then opts.temperature else cfg.temperature,
-					maxOutputTokens = if opts.maxOutputTokens ~= nil then opts.maxOutputTokens else cfg.maxOutputTokens,
-				},
+				generationConfig = genConfig,
 			}
 			if type(sysPrompt) == "string" and sysPrompt ~= "" then
 				payload.systemInstruction = {
@@ -1708,7 +1747,8 @@ __GEMINI_MODULES["GeminiClient"] = function()
 			return okEnc, bodyJson, url
 		end
 
-		local okEnc, bodyJson, url = buildBody(cleanModel)
+		local thinkingIncluded = true
+		local okEnc, bodyJson, url = buildBody(cleanModel, thinkingIncluded)
 		if not okEnc then
 			return {
 				ok = false,
@@ -1732,7 +1772,8 @@ __GEMINI_MODULES["GeminiClient"] = function()
 					["x-goog-api-key"] = apiKey,
 				},
 				Body = targetBody,
-				TimeoutSeconds = cfg.requestTimeoutSec or 30,
+				TimeoutSeconds = cfg.requestTimeoutSec or 60,
+				UseTimeoutGuard = cfg.useHttpTimeoutGuard == true,
 			})
 			if resp.Success then
 				local parsed = self:_parseGenerateResponse(resp.Body, targetModel, apiKey)
@@ -1760,6 +1801,17 @@ __GEMINI_MODULES["GeminiClient"] = function()
 			lastResult = res
 			local errMsg = tostring(res.error or "")
 
+			-- Strip thinkingConfig and retry once if model endpoint rejects thinking parameters with 400
+			if statusCode == 400 and thinkingIncluded and attempt < maxPrimaryAttempts and string.find(string.lower(errMsg), "thinking", 1, true) then
+				thinkingIncluded = false
+				local okNoThink, strippedBody, strippedUrl = buildBody(cleanModel, false)
+				if okNoThink then
+					bodyJson = strippedBody
+					url = strippedUrl
+					continue
+				end
+			end
+
 			-- Auto-recover once if Google returns 404 suggesting a newer model (e.g. gemini-2.5-flash -> gemini-3.8-flash)
 			if statusCode == 404 and not used404Fallback and attempt < maxPrimaryAttempts then
 				local matchedModel: any = string.match(errMsg, "use%s+models/([%w%._%-]+)")
@@ -1774,7 +1826,7 @@ __GEMINI_MODULES["GeminiClient"] = function()
 					if opts.model == nil then
 						self._settings:Set("model", cleanModel)
 					end
-					local okNewEnc, newBody, newUrl = buildBody(cleanModel)
+					local okNewEnc, newBody, newUrl = buildBody(cleanModel, thinkingIncluded)
 					if okNewEnc then
 						bodyJson = newBody
 						url = newUrl
@@ -1798,7 +1850,7 @@ __GEMINI_MODULES["GeminiClient"] = function()
 				if not triedModels[candidate] and fallbackCount < 2 then
 					triedModels[candidate] = true
 					fallbackCount += 1
-					local okFbEnc, fbBody, fbUrl = buildBody(candidate)
+					local okFbEnc, fbBody, fbUrl = buildBody(candidate, thinkingIncluded)
 					if okFbEnc then
 						local okFb, fbRes = sendOnce(candidate, fbUrl, fbBody)
 						if okFb then
@@ -1834,7 +1886,8 @@ __GEMINI_MODULES["GeminiClient"] = function()
 			Headers = {
 				["x-goog-api-key"] = cfg.apiKey,
 			},
-			TimeoutSeconds = cfg.requestTimeoutSec or 20,
+			TimeoutSeconds = cfg.requestTimeoutSec or 30,
+			UseTimeoutGuard = cfg.useHttpTimeoutGuard == true,
 		})
 
 		if not resp.Success then
@@ -4641,7 +4694,7 @@ __GEMINI_MODULES["WindUIAdapter"] = function()
 				local resp = compat:HttpRequest({
 					Url = url,
 					Method = "GET",
-					TimeoutSeconds = 20,
+					TimeoutSeconds = 25,
 				})
 				if resp.Success and type(resp.Body) == "string" and #resp.Body > 10000 then
 					sourceCode = resp.Body
@@ -5585,6 +5638,26 @@ __GEMINI_MODULES["UIController"] = function()
 				self._settings:Set("maxTreeDepth", val)
 			end,
 		})
+		tab:Dropdown({
+			Title = "Thinking Mode",
+			Values = { "fast", "balanced", "deep" },
+			Value = self._settings:Get("thinkingMode") or "fast",
+			Callback = function(selected: any)
+				local val = if type(selected) == "table" then selected.Title else tostring(selected)
+				if val == "fast" or val == "balanced" or val == "deep" then
+					self._settings:Set("thinkingMode", val)
+					self:ShowToast("Thinking: " .. val)
+				end
+			end,
+		})
+		tab:Slider({
+			Title = "HTTP Timeout (sec)",
+			Step = 5,
+			Value = { Min = 15, Max = 180, Default = self._settings:Get("requestTimeoutSec") },
+			Callback = function(val: number)
+				self._settings:Set("requestTimeoutSec", val)
+			end,
+		})
 		tab:Input({
 			Title = "Max Output Tokens",
 			Value = tostring(self._settings:Get("maxOutputTokens")),
@@ -5608,6 +5681,14 @@ __GEMINI_MODULES["UIController"] = function()
 			Value = self._settings:Get("autoFallbackOnOverload") ~= false,
 			Callback = function(v: boolean)
 				self._settings:Set("autoFallbackOnOverload", v)
+			end,
+		})
+		tab:Toggle({
+			Title = "Polling HTTP Timeout Guard",
+			Desc = "Enable only if executor request() hangs indefinitely",
+			Value = self._settings:Get("useHttpTimeoutGuard") == true,
+			Callback = function(v: boolean)
+				self._settings:Set("useHttpTimeoutGuard", v)
 			end,
 		})
 		tab:Toggle({

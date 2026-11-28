@@ -13,7 +13,9 @@ export type SettingsData = {
 	autoAttachContext: boolean,
 	autoFallbackOnOverload: boolean,
 	confirmBeforeRun: boolean,
+	thinkingMode: string,
 	requestTimeoutSec: number,
+	useHttpTimeoutGuard: boolean,
 	systemPrompt: string,
 	uiScale: number,
 }
@@ -67,7 +69,9 @@ local function cloneDefaults(): SettingsData
 		autoAttachContext = false,
 		autoFallbackOnOverload = true,
 		confirmBeforeRun = true,
-		requestTimeoutSec = 30,
+		thinkingMode = "fast",
+		requestTimeoutSec = 60,
+		useHttpTimeoutGuard = false,
 		systemPrompt = SettingsManager.DEFAULT_SYSTEM_PROMPT,
 		uiScale = 1.0,
 	}
@@ -132,8 +136,14 @@ function SettingsManager:_sanitizeAndApply(raw: { [string]: any })
 	if type(raw.confirmBeforeRun) == "boolean" then
 		self._data.confirmBeforeRun = raw.confirmBeforeRun
 	end
+	if type(raw.thinkingMode) == "string" and (raw.thinkingMode == "fast" or raw.thinkingMode == "balanced" or raw.thinkingMode == "deep") then
+		self._data.thinkingMode = raw.thinkingMode
+	end
 	if type(raw.requestTimeoutSec) == "number" then
-		self._data.requestTimeoutSec = math.floor(clamp(raw.requestTimeoutSec, 5, 120))
+		self._data.requestTimeoutSec = math.floor(clamp(raw.requestTimeoutSec, 5, 180))
+	end
+	if type(raw.useHttpTimeoutGuard) == "boolean" then
+		self._data.useHttpTimeoutGuard = raw.useHttpTimeoutGuard
 	end
 	if type(raw.systemPrompt) == "string" and raw.systemPrompt ~= "" then
 		self._data.systemPrompt = raw.systemPrompt

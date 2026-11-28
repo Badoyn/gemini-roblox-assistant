@@ -533,6 +533,93 @@ test("UIController integrates official WindUI API (Window, Tabs, Elements, Dialo
 	assertTrue(destroyed, "called Window:Destroy cleanly")
 end)
 
+-- 9. HTTP Direct Execution, Timeout Guard, and Adaptive ThinkingConfig
+test("CompatibilityLayer runs HTTP directly by default without nested task.spawn and honors explicit UseTimeoutGuard", function()
+	local mock = RobloxMock.BuildEnvironment("full_unc")
+	local spawnCalls = 0
+	mock.env.task = {
+		spawn = function(fn, ...)
+			spawnCalls += 1
+			-- Intentionally drop child callback to verify direct call ignores task.spawn and guard catches hangs
+		end,
+		wait = mock.env.task.wait,
+	}
+	local compat = CompatibilityLayer.new(mock.env)
+
+	-- Default mode must invoke httpFn directly on calling coroutine without task.spawn
+	local directResp = compat:HttpRequest({
+		Url = "https://example.com/ping",
+		Method = "GET",
+	})
+	assertTrue(directResp.Success, "direct HTTP succeeds even when nested task.spawn would drop coroutine")
+	assertEq(spawnCalls, 0, "did not wrap HTTP request in task.spawn by default")
+
+	-- Explicit UseTimeoutGuard = true catches indefinite executor hangs cleanly
+	local guardedResp = compat:HttpRequest({
+		Url = "https://example.com/hang",
+		Method = "GET",
+		TimeoutSeconds = 0.2,
+		UseTimeoutGuard = true,
+	})
+	assertTrue(not guardedResp.Success, "guarded request fails on hang")
+	assertEq(guardedResp.StatusCode, 408, "returns 408 Request Timeout")
+	assertEq(spawnCalls, 1, "spawned guard coroutine once when UseTimeoutGuard = true")
+end)
+
+test("SettingsManager defaults to 60s timeout, direct HTTP, fast thinking, and GeminiClient adapts thinkingConfig by model family", function()
+	local seenBodies = {}
+	local attempts = 0
+	local mock = RobloxMock.BuildEnvironment("full_unc", {
+		httpHandler = function(req)
+			attempts += 1
+			local _, body = CompatibilityLayer.new(RobloxMock.BuildEnvironment("full_unc").env):JsonDecode(req.Body)
+			table.insert(seenBodies, { url = req.Url, body = body })
+			-- Simulate unexpected model endpoint rejecting thinkingConfig with 400 on call 3
+			if attempts == 3 then
+				return {
+					Success = false,
+					StatusCode = 400,
+					StatusMessage = "Bad Request",
+					Body = '{"error":{"code":400,"message":"Unknown name thinkingConfig"}}',
+				}
+			end
+			return {
+				Success = true,
+				StatusCode = 200,
+				Body = '{"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}',
+			}
+		end,
+	})
+	local compat = CompatibilityLayer.new(mock.env)
+	local settings = SettingsManager.new(compat)
+	assertEq(settings:Get("requestTimeoutSec"), 60, "default timeout raised to 60s")
+	assertEq(settings:Get("useHttpTimeoutGuard"), false, "polling guard disabled by default")
+	assertEq(settings:Get("thinkingMode"), "fast", "fast thinking default")
+
+	settings:Set("apiKey", "AIzaSyValidMockKey12345")
+	local client = GeminiClient.new(compat, settings)
+
+	-- Gemini 3.8 uses thinkingBudget (1024 in fast mode)
+	settings:Set("model", "gemini-3.8-flash")
+	local res3 = client:GenerateContent({ { role = "user", parts = { { text = "Hi" } } } })
+	assertTrue(res3.ok, "gemini-3.8-flash request ok")
+	assertEq(seenBodies[1].body.generationConfig.thinkingConfig.thinkingBudget, 1024, "gemini-3.8 uses fast thinkingBudget")
+	assertTrue(seenBodies[1].body.generationConfig.thinkingConfig.thinkingLevel == nil, "gemini-3.8 does not pass thinkingLevel")
+
+	-- Gemini 4 uses thinkingLevel ("low" in fast mode) and NEVER thinkingBudget
+	settings:Set("model", "gemini-4-hydrogen")
+	local res4 = client:GenerateContent({ { role = "user", parts = { { text = "Hi" } } } })
+	assertTrue(res4.ok, "gemini-4-hydrogen request ok")
+	assertEq(seenBodies[2].body.generationConfig.thinkingConfig.thinkingLevel, "low", "gemini-4 uses low thinkingLevel")
+	assertTrue(seenBodies[2].body.generationConfig.thinkingConfig.thinkingBudget == nil, "gemini-4 does not pass thinkingBudget")
+
+	-- On HTTP 400 rejecting thinkingConfig, strips thinkingConfig and succeeds on retry (call 4)
+	local resFallback = client:GenerateContent({ { role = "user", parts = { { text = "Hi" } } } })
+	assertTrue(resFallback.ok, "recovered cleanly after 400 thinkingConfig rejection")
+	assertEq(#seenBodies, 4, "retried without thinkingConfig")
+	assertTrue(seenBodies[4].body.generationConfig.thinkingConfig == nil, "stripped thinkingConfig on retry")
+end)
+
 print(string.format("\nTest Summary: %d passed, %d failed", passed, failed))
 if failed > 0 then
 	error("Some tests failed")

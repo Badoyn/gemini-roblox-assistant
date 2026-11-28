@@ -14,6 +14,7 @@ export type HttpRequestOptions = {
 	Headers: { [string]: string }?,
 	Body: string?,
 	TimeoutSeconds: number?,
+	UseTimeoutGuard: boolean?,
 }
 
 export type HttpResponse = {
@@ -683,14 +684,15 @@ function CompatibilityLayer:HttpRequest(options: HttpRequestOptions): HttpRespon
 		Body = options.Body,
 	}
 
-	local timeoutSec = options.TimeoutSeconds or 30
+	local timeoutSec = options.TimeoutSeconds or 60
 	local done = false
 	local okCall = false
 	local rawResp: any = nil
 
-	-- If task.spawn/wait exist, guard against executors that hang indefinitely
+	-- Run executor HTTP directly on caller coroutine by default so executors whose request()
+	-- C hook binds/yields the calling thread do not stall inside a nested task.spawn wrapper.
 	local taskLib = self:_getGlobal("task")
-	if type(taskLib) == "table" and type(taskLib.spawn) == "function" and type(taskLib.wait) == "function" then
+	if options.UseTimeoutGuard == true and type(taskLib) == "table" and type(taskLib.spawn) == "function" and type(taskLib.wait) == "function" then
 		taskLib.spawn(function()
 			okCall, rawResp = pcall(httpFn, payload)
 			done = true

@@ -892,6 +892,26 @@ function UIController:_populateWindSettingsTab(tab: any)
 			self._settings:Set("maxTreeDepth", val)
 		end,
 	})
+	tab:Dropdown({
+		Title = "Thinking Mode",
+		Values = { "fast", "balanced", "deep" },
+		Value = self._settings:Get("thinkingMode") or "fast",
+		Callback = function(selected: any)
+			local val = if type(selected) == "table" then selected.Title else tostring(selected)
+			if val == "fast" or val == "balanced" or val == "deep" then
+				self._settings:Set("thinkingMode", val)
+				self:ShowToast("Thinking: " .. val)
+			end
+		end,
+	})
+	tab:Slider({
+		Title = "HTTP Timeout (sec)",
+		Step = 5,
+		Value = { Min = 15, Max = 180, Default = self._settings:Get("requestTimeoutSec") },
+		Callback = function(val: number)
+			self._settings:Set("requestTimeoutSec", val)
+		end,
+	})
 	tab:Input({
 		Title = "Max Output Tokens",
 		Value = tostring(self._settings:Get("maxOutputTokens")),
@@ -915,6 +935,14 @@ function UIController:_populateWindSettingsTab(tab: any)
 		Value = self._settings:Get("autoFallbackOnOverload") ~= false,
 		Callback = function(v: boolean)
 			self._settings:Set("autoFallbackOnOverload", v)
+		end,
+	})
+	tab:Toggle({
+		Title = "Polling HTTP Timeout Guard",
+		Desc = "Enable only if executor request() hangs indefinitely",
+		Value = self._settings:Get("useHttpTimeoutGuard") == true,
+		Callback = function(v: boolean)
+			self._settings:Set("useHttpTimeoutGuard", v)
 		end,
 	})
 	tab:Toggle({

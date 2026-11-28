@@ -44,7 +44,7 @@ function WindUIAdapter.Load(compat: any, injectedLib: any?): (any?, string)
 			local resp = compat:HttpRequest({
 				Url = url,
 				Method = "GET",
-				TimeoutSeconds = 20,
+				TimeoutSeconds = 25,
 			})
 			if resp.Success and type(resp.Body) == "string" and #resp.Body > 10000 then
 				sourceCode = resp.Body

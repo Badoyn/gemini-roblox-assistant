@@ -37,6 +37,25 @@ local RETRYABLE_STATUS: { [number]: boolean } = {
 	[504] = true,
 }
 
+local function buildThinkingConfig(targetModel: string, thinkingMode: string): { [string]: any }?
+	if string.match(targetModel, "^gemini%-4") ~= nil then
+		if thinkingMode == "fast" then
+			return { thinkingLevel = "low" }
+		elseif thinkingMode == "balanced" then
+			return { thinkingLevel = "medium" }
+		elseif thinkingMode == "deep" then
+			return { thinkingLevel = "high" }
+		end
+	elseif string.match(targetModel, "^gemini%-3") ~= nil then
+		if thinkingMode == "fast" then
+			return { thinkingBudget = 1024 }
+		elseif thinkingMode == "balanced" then
+			return { thinkingBudget = 4096 }
+		end
+	end
+	return nil
+end
+
 local function sanitizeSecret(text: string, apiKey: string): string
 	local out = text
 	if apiKey ~= "" then
@@ -182,16 +201,24 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 	local opts: { model: string?, systemPrompt: string?, temperature: number?, maxOutputTokens: number? } = (options or {}) :: any
 	local model = opts.model or cfg.model or "gemini-3.8-flash"
 	local cleanModel = string.gsub(model, "^models/", "")
+	local thinkingMode = cfg.thinkingMode or "fast"
 
-	local function buildBody(targetModel: string): (boolean, string, string)
+	local function buildBody(targetModel: string, includeThinking: boolean?): (boolean, string, string)
 		local url = string.format("%s/models/%s:generateContent", BASE_URL, urlEncodeSegment(targetModel))
 		local sysPrompt = if opts.systemPrompt ~= nil then opts.systemPrompt else cfg.systemPrompt
+		local genConfig: { [string]: any } = {
+			temperature = if opts.temperature ~= nil then opts.temperature else cfg.temperature,
+			maxOutputTokens = if opts.maxOutputTokens ~= nil then opts.maxOutputTokens else cfg.maxOutputTokens,
+		}
+		if includeThinking ~= false then
+			local tc = buildThinkingConfig(targetModel, thinkingMode)
+			if tc then
+				genConfig.thinkingConfig = tc
+			end
+		end
 		local payload: { [string]: any } = {
 			contents = contents,
-			generationConfig = {
-				temperature = if opts.temperature ~= nil then opts.temperature else cfg.temperature,
-				maxOutputTokens = if opts.maxOutputTokens ~= nil then opts.maxOutputTokens else cfg.maxOutputTokens,
-			},
+			generationConfig = genConfig,
 		}
 		if type(sysPrompt) == "string" and sysPrompt ~= "" then
 			payload.systemInstruction = {
@@ -202,7 +229,8 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 		return okEnc, bodyJson, url
 	end
 
-	local okEnc, bodyJson, url = buildBody(cleanModel)
+	local thinkingIncluded = true
+	local okEnc, bodyJson, url = buildBody(cleanModel, thinkingIncluded)
 	if not okEnc then
 		return {
 			ok = false,
@@ -226,7 +254,8 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 				["x-goog-api-key"] = apiKey,
 			},
 			Body = targetBody,
-			TimeoutSeconds = cfg.requestTimeoutSec or 30,
+			TimeoutSeconds = cfg.requestTimeoutSec or 60,
+			UseTimeoutGuard = cfg.useHttpTimeoutGuard == true,
 		})
 		if resp.Success then
 			local parsed = self:_parseGenerateResponse(resp.Body, targetModel, apiKey)
@@ -254,6 +283,17 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 		lastResult = res
 		local errMsg = tostring(res.error or "")
 
+		-- Strip thinkingConfig and retry once if model endpoint rejects thinking parameters with 400
+		if statusCode == 400 and thinkingIncluded and attempt < maxPrimaryAttempts and string.find(string.lower(errMsg), "thinking", 1, true) then
+			thinkingIncluded = false
+			local okNoThink, strippedBody, strippedUrl = buildBody(cleanModel, false)
+			if okNoThink then
+				bodyJson = strippedBody
+				url = strippedUrl
+				continue
+			end
+		end
+
 		-- Auto-recover once if Google returns 404 suggesting a newer model (e.g. gemini-2.5-flash -> gemini-3.8-flash)
 		if statusCode == 404 and not used404Fallback and attempt < maxPrimaryAttempts then
 			local matchedModel: any = string.match(errMsg, "use%s+models/([%w%._%-]+)")
@@ -268,7 +308,7 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 				if opts.model == nil then
 					self._settings:Set("model", cleanModel)
 				end
-				local okNewEnc, newBody, newUrl = buildBody(cleanModel)
+				local okNewEnc, newBody, newUrl = buildBody(cleanModel, thinkingIncluded)
 				if okNewEnc then
 					bodyJson = newBody
 					url = newUrl
@@ -292,7 +332,7 @@ function GeminiClient:GenerateContent(contents: { any }, options: { model: strin
 			if not triedModels[candidate] and fallbackCount < 2 then
 				triedModels[candidate] = true
 				fallbackCount += 1
-				local okFbEnc, fbBody, fbUrl = buildBody(candidate)
+				local okFbEnc, fbBody, fbUrl = buildBody(candidate, thinkingIncluded)
 				if okFbEnc then
 					local okFb, fbRes = sendOnce(candidate, fbUrl, fbBody)
 					if okFb then
@@ -328,7 +368,8 @@ function GeminiClient:ListModels(): (boolean, { string }, string?)
 		Headers = {
 			["x-goog-api-key"] = cfg.apiKey,
 		},
-		TimeoutSeconds = cfg.requestTimeoutSec or 20,
+		TimeoutSeconds = cfg.requestTimeoutSec or 30,
+		UseTimeoutGuard = cfg.useHttpTimeoutGuard == true,
 	})
 
 	if not resp.Success then
