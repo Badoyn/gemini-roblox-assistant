@@ -1,0 +1,292 @@
+--!strict
+-- GeminiClient: HTTP REST client for Google Gemini v1beta API.
+-- Uses x-goog-api-key header (never query string), handles retries, timeouts, and error reporting.
+
+export type GeminiResult = {
+	ok: boolean,
+	text: string?,
+	error: string?,
+	statusCode: number?,
+	finishReason: string?,
+	usage: {
+		promptTokens: number,
+		outputTokens: number,
+		totalTokens: number,
+	}?,
+	model: string?,
+}
+
+local GeminiClient = {}
+GeminiClient.__index = GeminiClient
+
+local BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+
+local RETRYABLE_STATUS: { [number]: boolean } = {
+	[408] = true,
+	[429] = true,
+	[500] = true,
+	[502] = true,
+	[503] = true,
+	[504] = true,
+}
+
+local function sanitizeSecret(text: string, apiKey: string): string
+	local out = text
+	if apiKey ~= "" then
+		local escaped = string.gsub(apiKey, "([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+		out = string.gsub(out, escaped, "[REDACTED_KEY]")
+	end
+	out = string.gsub(out, "AIza[0-9A-Za-z_%-]+", "[REDACTED_KEY]")
+	return out
+end
+
+local function urlEncodeSegment(segment: string): string
+	return (string.gsub(segment, "[^%w%-_%.~]", function(ch: string): string
+		return string.format("%%%02X", string.byte(ch))
+	end))
+end
+
+function GeminiClient.new(compat: any, settings: any)
+	local self = setmetatable({}, GeminiClient)
+	self._compat = compat
+	self._settings = settings
+	return self
+end
+
+function GeminiClient:_extractErrorMessage(resp: any, apiKey: string): string
+	local bodyStr = tostring(resp.Body or "")
+	if bodyStr ~= "" then
+		local okJson, parsed = self._compat:JsonDecode(bodyStr)
+		if okJson and type(parsed) == "table" and type(parsed.error) == "table" then
+			local errObj = parsed.error
+			local code = errObj.code or resp.StatusCode
+			local status = tostring(errObj.status or "")
+			local msg = tostring(errObj.message or "Unknown API error")
+			return sanitizeSecret(string.format("Gemini API Error (%s %s): %s", tostring(code), status, msg), apiKey)
+		end
+	end
+	local fallback = resp.Error or resp.StatusMessage or ("HTTP " .. tostring(resp.StatusCode))
+	return sanitizeSecret(tostring(fallback), apiKey)
+end
+
+function GeminiClient:_parseGenerateResponse(body: string, model: string, apiKey: string): GeminiResult
+	local okJson, decoded = self._compat:JsonDecode(body)
+	if not okJson or type(decoded) ~= "table" then
+		return {
+			ok = false,
+			error = "Failed to decode Gemini JSON response: " .. tostring(decoded),
+			model = model,
+		}
+	end
+
+	if type(decoded.error) == "table" then
+		return {
+			ok = false,
+			error = sanitizeSecret(tostring(decoded.error.message or "Gemini returned error"), apiKey),
+			statusCode = tonumber(decoded.error.code),
+			model = model,
+		}
+	end
+
+	local promptFeedback = decoded.promptFeedback
+	if type(promptFeedback) == "table" and promptFeedback.blockReason then
+		return {
+			ok = false,
+			error = "Request blocked by Gemini safety filter: " .. tostring(promptFeedback.blockReason),
+			finishReason = tostring(promptFeedback.blockReason),
+			model = model,
+		}
+	end
+
+	local candidates = decoded.candidates
+	if type(candidates) ~= "table" or #candidates == 0 then
+		return {
+			ok = false,
+			error = "Gemini returned no candidates (empty response)",
+			model = model,
+		}
+	end
+
+	local first = candidates[1]
+	local finishReason = if type(first.finishReason) == "string" then first.finishReason else nil
+	local textParts = {} :: { string }
+
+	if type(first.content) == "table" and type(first.content.parts) == "table" then
+		for _, part in ipairs(first.content.parts) do
+			if type(part) == "table" and type(part.text) == "string" and not part.thought then
+				table.insert(textParts, part.text)
+			end
+		end
+	end
+
+	local finalText = table.concat(textParts, "\n")
+	if finalText == "" then
+		local reasonNote = if finishReason then (" (finishReason: " .. finishReason .. ")") else ""
+		return {
+			ok = false,
+			error = "Gemini returned empty text output" .. reasonNote .. ". Try increasing maxOutputTokens.",
+			finishReason = finishReason,
+			model = model,
+		}
+	end
+
+	local usage = nil
+	if type(decoded.usageMetadata) == "table" then
+		usage = {
+			promptTokens = tonumber(decoded.usageMetadata.promptTokenCount) or 0,
+			outputTokens = tonumber(decoded.usageMetadata.candidatesTokenCount) or 0,
+			totalTokens = tonumber(decoded.usageMetadata.totalTokenCount) or 0,
+		}
+	end
+
+	return {
+		ok = true,
+		text = finalText,
+		finishReason = finishReason,
+		usage = usage,
+		model = model,
+	}
+end
+
+function GeminiClient:GenerateContent(contents: { any }, options: { model: string?, systemPrompt: string?, temperature: number?, maxOutputTokens: number? }?): GeminiResult
+	if not self._compat.Capabilities.http.available then
+		return {
+			ok = false,
+			error = "HTTP requests unavailable in this executor (" .. tostring(self._compat.Capabilities.http.note or "no request API") .. ")",
+		}
+	end
+
+	local cfg = self._settings:GetAll()
+	local apiKey = cfg.apiKey
+	if type(apiKey) ~= "string" or #apiKey < 10 then
+		return {
+			ok = false,
+			error = "Gemini API Key is not configured. Open Settings tab to set your key.",
+		}
+	end
+
+	local opts: { model: string?, systemPrompt: string?, temperature: number?, maxOutputTokens: number? } = (options or {}) :: any
+	local model = opts.model or cfg.model or "gemini-2.5-flash"
+	local cleanModel = string.gsub(model, "^models/", "")
+	local url = string.format("%s/models/%s:generateContent", BASE_URL, urlEncodeSegment(cleanModel))
+
+	local sysPrompt = if opts.systemPrompt ~= nil then opts.systemPrompt else cfg.systemPrompt
+	local payload: { [string]: any } = {
+		contents = contents,
+		generationConfig = {
+			temperature = if opts.temperature ~= nil then opts.temperature else cfg.temperature,
+			maxOutputTokens = if opts.maxOutputTokens ~= nil then opts.maxOutputTokens else cfg.maxOutputTokens,
+		},
+	}
+	if type(sysPrompt) == "string" and sysPrompt ~= "" then
+		payload.systemInstruction = {
+			parts = { { text = sysPrompt } },
+		}
+	end
+
+	local okEnc, bodyJson = self._compat:JsonEncode(payload)
+	if not okEnc then
+		return {
+			ok = false,
+			error = "Failed to serialize Gemini request payload: " .. tostring(bodyJson),
+			model = cleanModel,
+		}
+	end
+
+	local maxAttempts = 3
+	local lastResult: GeminiResult = { ok = false, error = "Unknown error", model = cleanModel }
+
+	for attempt = 1, maxAttempts do
+		local resp = self._compat:HttpRequest({
+			Url = url,
+			Method = "POST",
+			Headers = {
+				["Content-Type"] = "application/json",
+				["x-goog-api-key"] = apiKey,
+			},
+			Body = bodyJson,
+			TimeoutSeconds = cfg.requestTimeoutSec or 30,
+		})
+
+		if resp.Success then
+			local parsed = self:_parseGenerateResponse(resp.Body, cleanModel, apiKey)
+			parsed.statusCode = resp.StatusCode
+			return parsed
+		end
+
+		local errMsg = self:_extractErrorMessage(resp, apiKey)
+		lastResult = {
+			ok = false,
+			error = errMsg,
+			statusCode = resp.StatusCode,
+			model = cleanModel,
+		}
+
+		local statusCode: number = resp.StatusCode or 0
+		if RETRYABLE_STATUS[statusCode] and attempt < maxAttempts then
+			local backoff = attempt * 1.0
+			self._compat:Wait(backoff)
+		else
+			break
+		end
+	end
+
+	return lastResult
+end
+
+function GeminiClient:ListModels(): (boolean, { string }, string?)
+	if not self._compat.Capabilities.http.available then
+		return false, {}, "HTTP unavailable"
+	end
+	local cfg = self._settings:GetAll()
+	if not self._settings:HasApiKey() then
+		return false, {}, "API Key is not set"
+	end
+
+	local resp = self._compat:HttpRequest({
+		Url = BASE_URL .. "/models",
+		Method = "GET",
+		Headers = {
+			["x-goog-api-key"] = cfg.apiKey,
+		},
+		TimeoutSeconds = cfg.requestTimeoutSec or 20,
+	})
+
+	if not resp.Success then
+		return false, {}, self:_extractErrorMessage(resp, cfg.apiKey)
+	end
+
+	local okJson, decoded = self._compat:JsonDecode(resp.Body)
+	if not okJson or type(decoded) ~= "table" or type(decoded.models) ~= "table" then
+		return false, {}, "Invalid models response JSON"
+	end
+
+	local models = {} :: { string }
+	for _, entry in ipairs(decoded.models) do
+		if type(entry) == "table" and type(entry.name) == "string" then
+			local supportsGen = false
+			if type(entry.supportedGenerationMethods) == "table" then
+				for _, m in ipairs(entry.supportedGenerationMethods) do
+					if m == "generateContent" then
+						supportsGen = true
+						break
+					end
+				end
+			else
+				supportsGen = true
+			end
+			if supportsGen then
+				local shortName = string.gsub(entry.name, "^models/", "")
+				table.insert(models, shortName)
+			end
+		end
+	end
+
+	if #models > 0 then
+		table.sort(models)
+		self._settings:SetAvailableModels(models)
+	end
+	return true, models, nil
+end
+
+return GeminiClient

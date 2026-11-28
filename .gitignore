@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.DS_Store
+GeminiAssistant/settings.json
+GeminiAssistant/chat_history.json
+*.tmp

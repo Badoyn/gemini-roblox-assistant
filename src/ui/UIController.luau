@@ -1,0 +1,1644 @@
+--!strict
+-- UIController: Modern dark IDE Roblox UI uniting Explorer, AI Chat, Script Editor, and Settings.
+-- Supports dragging (Mouse + Touch), collapsible window/panels, mobile adaptation, and clean teardown.
+
+local UIController = {}
+UIController.__index = UIController
+
+local TABS = { "Explorer", "AI Chat", "Editor", "Settings" }
+
+function UIController.new(deps: {
+	compat: any,
+	settings: any,
+	history: any,
+	gemini: any,
+	analyzer: any,
+	codeGen: any,
+	explorer: any,
+	editor: any,
+	theme: any,
+	markdown: any,
+})
+	local self: any = setmetatable({}, UIController)
+	self._compat = deps.compat
+	self._settings = deps.settings
+	self._history = deps.history
+	self._gemini = deps.gemini
+	self._analyzer = deps.analyzer
+	self._codeGen = deps.codeGen
+	self._explorer = deps.explorer
+	self._editor = deps.editor
+	self._theme = deps.theme
+	self._markdown = deps.markdown
+
+	self._conns = {} :: { any }
+	self._unsubs = {} :: { () -> () }
+	self._activeTab = "AI Chat"
+	self._collapsed = false
+	self._busy = false
+	self._attachPlaceInChat = self._settings:Get("autoAttachContext") == true
+	self._mobileExplorerPane = "Tree"
+	self._findMatches = {} :: { any }
+	self._findIndex = 0
+	self._findCaseSensitive = false
+	self._findVisible = false
+	self._findQuery = ""
+
+	self:_buildGui()
+	return self
+end
+
+function UIController:_trackConn(conn: any)
+	if conn then
+		table.insert(self._conns, conn)
+	end
+end
+
+function UIController:_getViewportMetrics(): (number, number, boolean)
+	local UIS = self._compat:GetService("UserInputService")
+	local touchEnabled = false
+	if UIS then
+		pcall(function()
+			touchEnabled = UIS.TouchEnabled == true
+		end)
+	end
+	local vx, vy = 1280, 720
+	local ws = self._compat:GetService("Workspace")
+	if ws then
+		local okCam, cam = pcall(function()
+			return ws.CurrentCamera
+		end)
+		if okCam and cam and cam.ViewportSize then
+			vx = cam.ViewportSize.X
+			vy = cam.ViewportSize.Y
+		end
+	end
+	return vx, vy, touchEnabled
+end
+
+function UIController:_buildGui()
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local EnumLib = self._compat:GetEnum()
+
+	local screenGui = self._compat:NewInstance("ScreenGui", nil)
+	screenGui.Name = "GeminiAssistantRoot"
+	screenGui.ResetOnSpawn = false
+	pcall(function()
+		screenGui.ZIndexBehavior = EnumLib.ZIndexBehavior.Sibling
+		screenGui.DisplayOrder = 100
+	end)
+	self._screenGui = screenGui
+
+	local _, mountMethod = self._compat:ProtectAndMountGui(screenGui)
+	self._mountMethod = mountMethod
+
+	local vx, vy, touchEnabled = self:_getViewportMetrics()
+	local profile = self._theme:GetLayoutProfile(vx, vy, touchEnabled, self._settings:Get("uiScale"))
+	self._profile = profile
+
+	local mainWindow = self._theme:CreateFrame(screenGui, {
+		name = "MainWindow",
+		size = UDim2Lib.new(0, profile.windowWidth, 0, profile.windowHeight),
+		position = UDim2Lib.new(0.5, -math.floor(profile.windowWidth / 2), 0.5, -math.floor(profile.windowHeight / 2)),
+		colorKey = "bg",
+		corner = 8,
+		stroke = true,
+	})
+	mainWindow.ClipsDescendants = true
+	self._window = mainWindow
+
+	-- Header bar (draggable)
+	local header = self._theme:CreateFrame(mainWindow, {
+		name = "Header",
+		size = UDim2Lib.new(1, 0, 0, profile.headerHeight),
+		colorKey = "surface",
+		corner = 0,
+		stroke = false,
+	})
+	self._theme:AddPadding(header, 10, 0)
+	self:_enableDragging(header, mainWindow)
+
+	self._theme:CreateLabel(header, {
+		name = "Title",
+		text = "Gemini Roblox Assistant",
+		size = UDim2Lib.new(0.45, 0, 1, 0),
+		textSize = profile.fontSize + 1,
+		font = EnumLib.Font.GothamBold,
+		colorKey = "text",
+	})
+
+	local statusLabel = self._theme:CreateLabel(header, {
+		name = "StatusBadge",
+		text = string.format("%s | %s", self._settings:Get("model"), self._compat.ExecutorInfo.name),
+		size = UDim2Lib.new(0.32, 0, 1, 0),
+		position = UDim2Lib.new(0.45, 0, 0, 0),
+		textSize = 11,
+		colorKey = "textMuted",
+		alignX = EnumLib.TextXAlignment.Right,
+	})
+	self._statusLabel = statusLabel
+
+	local headerControls = self._theme:CreateFrame(header, {
+		size = UDim2Lib.new(0.23, 0, 1, 0),
+		position = UDim2Lib.new(0.77, 0, 0, 0),
+	})
+	headerControls.BackgroundTransparency = 1
+	local hcLayout = self._theme:AddListLayout(headerControls, 6, true)
+	hcLayout.HorizontalAlignment = EnumLib.HorizontalAlignment.Right
+
+	local collapseBtn = self._theme:CreateButton(headerControls, {
+		text = "-",
+		size = UDim2Lib.new(0, 26, 0, 24),
+		colorKey = "elevated",
+		layoutOrder = 1,
+		onClick = function()
+			self:ToggleCollapsed()
+		end,
+	})
+	self._collapseBtn = collapseBtn
+
+	self._theme:CreateButton(headerControls, {
+		text = "X",
+		size = UDim2Lib.new(0, 26, 0, 24),
+		colorKey = "danger",
+		layoutOrder = 2,
+		onClick = function()
+			self:Destroy()
+		end,
+	})
+
+	-- Tab Bar
+	local tabBar = self._theme:CreateFrame(mainWindow, {
+		name = "TabBar",
+		size = UDim2Lib.new(1, 0, 0, profile.tabBarHeight),
+		position = UDim2Lib.new(0, 0, 0, profile.headerHeight),
+		colorKey = "surface",
+		stroke = true,
+	})
+	self._theme:AddPadding(tabBar, 8, 4)
+	self._theme:AddListLayout(tabBar, 6, true)
+	self._tabBar = tabBar
+	self._tabButtons = {} :: { [string]: any }
+
+	for idx, tabName in ipairs(TABS) do
+		local btn = self._theme:CreateButton(tabBar, {
+			name = "Tab_" .. tabName,
+			text = tabName,
+			size = UDim2Lib.new(0, if profile.isMobile then 72 else 96, 1, 0),
+			textSize = profile.fontSize - 1,
+			colorKey = if tabName == self._activeTab then "accent" else "elevated",
+			layoutOrder = idx,
+			onClick = function()
+				self:SwitchTab(tabName)
+			end,
+		})
+		self._tabButtons[tabName] = btn
+	end
+
+	-- Content Body
+	local topOffset = profile.headerHeight + profile.tabBarHeight
+	local body = self._theme:CreateFrame(mainWindow, {
+		name = "Body",
+		size = UDim2Lib.new(1, 0, 1, -topOffset),
+		position = UDim2Lib.new(0, 0, 0, topOffset),
+		colorKey = "bg",
+	})
+	self._body = body
+	self._pages = {} :: { [string]: any }
+
+	self._pages["Explorer"] = self:_buildExplorerTab(body)
+	self._pages["AI Chat"] = self:_buildChatTab(body)
+	self._pages["Editor"] = self:_buildEditorTab(body)
+	self._pages["Settings"] = self:_buildSettingsTab(body)
+
+	-- Toast container
+	self._toastLabel = self._theme:CreateLabel(mainWindow, {
+		name = "Toast",
+		text = "",
+		size = UDim2Lib.new(0.6, 0, 0, 28),
+		position = UDim2Lib.new(0.2, 0, 1, -36),
+		textSize = 12,
+		colorKey = "text",
+		alignX = EnumLib.TextXAlignment.Center,
+	})
+	self._toastLabel.BackgroundColor3 = self._theme:Color("elevated")
+	self._toastLabel.BackgroundTransparency = 1
+	self._toastLabel.Visible = false
+	self._theme:AddCorner(self._toastLabel, 6)
+	self._theme:AddStroke(self._toastLabel, "accent", 1)
+
+	-- Bind reactive subscriptions
+	table.insert(self._unsubs, self._settings:OnChanged(function(cfg)
+		self._statusLabel.Text = string.format("%s | %s", cfg.model, self._compat.ExecutorInfo.name)
+	end))
+	table.insert(self._unsubs, self._explorer:OnTreeChanged(function()
+		self:_renderExplorerTree()
+	end))
+	table.insert(self._unsubs, self._explorer:OnSelectionChanged(function(inst)
+		self:_renderExplorerInspector(inst)
+		self:_updateChatSelectedChip()
+	end))
+	table.insert(self._unsubs, self._history:OnChanged(function()
+		self:_renderChatMessages()
+	end))
+	table.insert(self._unsubs, self._editor:OnTextChanged(function(text)
+		self:_syncEditorVisuals(text)
+	end))
+
+	self:SwitchTab(self._activeTab)
+	self:_renderExplorerTree()
+	self:_renderChatMessages()
+	self:_syncEditorVisuals(self._editor:GetText())
+end
+
+function UIController:_enableDragging(dragHandle: any, targetFrame: any)
+	local UIS = self._compat:GetService("UserInputService")
+	local EnumLib = self._compat:GetEnum()
+	if not UIS then
+		return
+	end
+	local dragging = false
+	local dragStart: any = nil
+	local startPos: any = nil
+
+	self:_trackConn(dragHandle.InputBegan:Connect(function(input: any)
+		if input.UserInputType == EnumLib.UserInputType.MouseButton1
+			or input.UserInputType == EnumLib.UserInputType.Touch
+		then
+			dragging = true
+			dragStart = input.Position
+			startPos = targetFrame.Position
+		end
+	end))
+
+	self:_trackConn(UIS.InputChanged:Connect(function(input: any)
+		if not dragging or not dragStart or not startPos then
+			return
+		end
+		if input.UserInputType == EnumLib.UserInputType.MouseMovement
+			or input.UserInputType == EnumLib.UserInputType.Touch
+		then
+			local delta = input.Position - dragStart
+			local UDim2Lib = self._compat:GetGlobal("UDim2")
+			local vx, vy = self:_getViewportMetrics()
+			local newX = math.clamp(startPos.X.Offset + delta.X, -math.floor(vx * 0.45), math.floor(vx * 0.45))
+			local newY = math.clamp(startPos.Y.Offset + delta.Y, -math.floor(vy * 0.45), math.floor(vy * 0.45))
+			targetFrame.Position = UDim2Lib.new(startPos.X.Scale, newX, startPos.Y.Scale, newY)
+		end
+	end))
+
+	self:_trackConn(UIS.InputEnded:Connect(function(input: any)
+		if input.UserInputType == EnumLib.UserInputType.MouseButton1
+			or input.UserInputType == EnumLib.UserInputType.Touch
+		then
+			dragging = false
+		end
+	end))
+end
+
+function UIController:SwitchTab(tabName: string)
+	if not self._pages[tabName] then
+		return
+	end
+	self._activeTab = tabName
+	for name, page in pairs(self._pages) do
+		page.Visible = (name == tabName)
+	end
+	for name, btn in pairs(self._tabButtons) do
+		local colorKey = if name == tabName then "accent" else "elevated"
+		self._theme:Tween(btn, 0.14, { BackgroundColor3 = self._theme:Color(colorKey) })
+	end
+end
+
+function UIController:ToggleCollapsed()
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	self._collapsed = not self._collapsed
+	self._collapseBtn.Text = if self._collapsed then "+" else "-"
+	self._tabBar.Visible = not self._collapsed
+	self._body.Visible = not self._collapsed
+	local targetH = if self._collapsed then self._profile.headerHeight else self._profile.windowHeight
+	self._theme:Tween(self._window, 0.18, {
+		Size = UDim2Lib.new(0, self._profile.windowWidth, 0, targetH),
+	})
+end
+
+function UIController:ShowToast(message: string)
+	self._toastLabel.Text = message
+	self._toastLabel.Visible = true
+	self._toastLabel.BackgroundTransparency = 0.08
+	self._compat:Spawn(function()
+		self._compat:Wait(2.6)
+		if self._toastLabel and self._toastLabel.Text == message then
+			self._toastLabel.Visible = false
+		end
+	end)
+end
+
+function UIController:CopyTextWithFallback(text: string, label: string?)
+	local ok = self._compat:SetClipboard(text)
+	if ok then
+		self:ShowToast("Copied " .. (label or "to clipboard"))
+		return
+	end
+	self:_showModalText(label or "Copy Text (Clipboard API unavailable)", text)
+end
+
+function UIController:_showModalText(title: string, content: string)
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local EnumLib = self._compat:GetEnum()
+	local modal = self._theme:CreateFrame(self._window, {
+		name = "TextModal",
+		size = UDim2Lib.new(0.86, 0, 0.72, 0),
+		position = UDim2Lib.new(0.07, 0, 0.14, 0),
+		colorKey = "surface",
+		corner = 8,
+		stroke = true,
+	})
+	modal.ZIndex = 50
+	self._theme:AddPadding(modal, 10, 10)
+	self._theme:CreateLabel(modal, {
+		text = title,
+		size = UDim2Lib.new(0.8, 0, 0, 24),
+		font = EnumLib.Font.GothamBold,
+	})
+	self._theme:CreateButton(modal, {
+		text = "Close",
+		size = UDim2Lib.new(0, 64, 0, 24),
+		position = UDim2Lib.new(1, -64, 0, 0),
+		colorKey = "danger",
+		onClick = function()
+			modal:Destroy()
+		end,
+	})
+	local box = self._theme:CreateTextBox(modal, {
+		text = content,
+		size = UDim2Lib.new(1, 0, 1, -32),
+		position = UDim2Lib.new(0, 0, 0, 32),
+		font = EnumLib.Font.Code,
+		multiLine = true,
+		wrapped = false,
+	})
+	pcall(function()
+		box.TextEditable = false
+	end)
+end
+
+function UIController:_confirmDialog(title: string, bodyText: string, onConfirm: () -> ())
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local EnumLib = self._compat:GetEnum()
+	local modal = self._theme:CreateFrame(self._window, {
+		name = "ConfirmModal",
+		size = UDim2Lib.new(0.75, 0, 0, 165),
+		position = UDim2Lib.new(0.125, 0, 0.35, 0),
+		colorKey = "surface",
+		corner = 8,
+		stroke = true,
+	})
+	modal.ZIndex = 60
+	self._theme:AddPadding(modal, 12, 12)
+	self._theme:CreateLabel(modal, {
+		text = title,
+		size = UDim2Lib.new(1, 0, 0, 22),
+		font = EnumLib.Font.GothamBold,
+		textSize = 14,
+	})
+	self._theme:CreateLabel(modal, {
+		text = bodyText,
+		size = UDim2Lib.new(1, 0, 0, 74),
+		position = UDim2Lib.new(0, 0, 0, 28),
+		colorKey = "textMuted",
+		wrapped = true,
+	})
+	self._theme:CreateButton(modal, {
+		text = "Cancel",
+		size = UDim2Lib.new(0, 90, 0, 28),
+		position = UDim2Lib.new(1, -190, 1, -28),
+		colorKey = "elevated",
+		onClick = function()
+			modal:Destroy()
+		end,
+	})
+	self._theme:CreateButton(modal, {
+		text = "Confirm Run",
+		size = UDim2Lib.new(0, 92, 0, 28),
+		position = UDim2Lib.new(1, -92, 1, -28),
+		colorKey = "warning",
+		onClick = function()
+			modal:Destroy()
+			onConfirm()
+		end,
+	})
+end
+
+-- ==================== TAB 1: EXPLORER ====================
+function UIController:_buildExplorerTab(parent: any): any
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local p = self._profile.padding
+	local container = self._theme:CreateFrame(parent, { name = "ExplorerPage", colorKey = "bg" })
+	self._theme:AddPadding(container, p, p)
+
+	local toolbar = self._theme:CreateFrame(container, {
+		name = "ExplorerToolbar",
+		size = UDim2Lib.new(1, 0, 0, 32),
+		colorKey = "bg",
+	})
+	self._theme:AddListLayout(toolbar, 6, true)
+
+	local searchBox = self._theme:CreateTextBox(toolbar, {
+		placeholder = "Search Name or ClassName...",
+		size = UDim2Lib.new(if self._profile.isMobile then 0.56 else 0.72, 0, 1, 0),
+		layoutOrder = 1,
+	})
+	self:_trackConn(searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+		self._explorer:SetSearchQuery(searchBox.Text)
+	end))
+
+	self._theme:CreateButton(toolbar, {
+		text = "Refresh",
+		size = UDim2Lib.new(0, 70, 1, 0),
+		layoutOrder = 2,
+		onClick = function()
+			self._explorer:Refresh()
+			self:ShowToast("Explorer refreshed")
+		end,
+	})
+
+	if self._profile.isMobile then
+		local toggleBtn: any
+		toggleBtn = self._theme:CreateButton(toolbar, {
+			text = "Props",
+			size = UDim2Lib.new(0, 62, 1, 0),
+			colorKey = "accent",
+			layoutOrder = 3,
+			onClick = function()
+				self._mobileExplorerPane = if self._mobileExplorerPane == "Tree" then "Inspector" else "Tree"
+				toggleBtn.Text = if self._mobileExplorerPane == "Tree" then "Props" else "Tree"
+				self._explorerTreeScroll.Visible = (self._mobileExplorerPane == "Tree")
+				self._explorerInspPanel.Visible = (self._mobileExplorerPane == "Inspector")
+			end,
+		})
+	end
+
+	local bodySplit = self._theme:CreateFrame(container, {
+		size = UDim2Lib.new(1, 0, 1, -38),
+		position = UDim2Lib.new(0, 0, 0, 38),
+		colorKey = "bg",
+	})
+
+	local treeScroll = self._theme:CreateScrollingFrame(bodySplit, {
+		name = "TreeScroll",
+		size = if self._profile.isMobile then UDim2Lib.new(1, 0, 1, 0) else UDim2Lib.new(0.48, -4, 1, 0),
+		colorKey = "surface",
+		transparency = 0,
+	})
+	self._theme:AddCorner(treeScroll, 6)
+	self._theme:AddStroke(treeScroll)
+	self._theme:AddPadding(treeScroll, 4, 4)
+	self._theme:AddListLayout(treeScroll, 2, false)
+	self._explorerTreeScroll = treeScroll
+
+	local inspPanel = self._theme:CreateFrame(bodySplit, {
+		name = "InspectorPanel",
+		size = if self._profile.isMobile then UDim2Lib.new(1, 0, 1, 0) else UDim2Lib.new(0.52, -4, 1, 0),
+		position = if self._profile.isMobile then UDim2Lib.new(0, 0, 0, 0) else UDim2Lib.new(0.48, 4, 0, 0),
+		colorKey = "surface",
+		corner = 6,
+		stroke = true,
+	})
+	if self._profile.isMobile then
+		inspPanel.Visible = false
+	end
+	self._explorerInspPanel = inspPanel
+	self._theme:AddPadding(inspPanel, 8, 8)
+
+	self._inspHeader = self._theme:CreateLabel(inspPanel, {
+		text = "Select an Instance in the tree",
+		size = UDim2Lib.new(1, 0, 0, 22),
+		colorKey = "textMuted",
+	})
+
+	local inspActions = self._theme:CreateFrame(inspPanel, {
+		size = UDim2Lib.new(1, 0, 0, 28),
+		position = UDim2Lib.new(0, 0, 0, 26),
+		colorKey = "surface",
+	})
+	self._theme:AddListLayout(inspActions, 6, true)
+
+	self._theme:CreateButton(inspActions, {
+		text = "Inspect AI",
+		size = UDim2Lib.new(0, 80, 1, 0),
+		colorKey = "accent",
+		layoutOrder = 1,
+		onClick = function()
+			local sel = self._explorer:GetSelected()
+			if not sel then
+				self:ShowToast("Select an Instance first")
+				return
+			end
+			self:SwitchTab("AI Chat")
+			self:_runAsyncAction("Inspecting " .. sel.Name, function()
+				local res = self._codeGen:InspectInstance(sel)
+				self._history:AddMessage("user", "[Inspect] " .. self._explorer:GetPath(sel), { contextAttached = true })
+				if res.ok and res.text then
+					self._history:AddMessage("model", res.text, { model = res.model })
+				else
+					self._history:AddMessage("model", "Error: " .. tostring(res.error), { errorMessage = tostring(res.error) })
+				end
+			end)
+		end,
+	})
+
+	self._theme:CreateButton(inspActions, {
+		text = "View Source",
+		size = UDim2Lib.new(0, 88, 1, 0),
+		layoutOrder = 2,
+		onClick = function()
+			local sel = self._explorer:GetSelected()
+			if not sel then
+				return
+			end
+			local src, method = self._explorer:ReadScriptSource(sel)
+			if src then
+				self._editor:SetScriptName(sel.Name .. ".luau")
+				self._editor:SetText(src, true)
+				self:SwitchTab("Editor")
+				self:ShowToast("Loaded source (" .. method .. ")")
+			else
+				self:ShowToast(method)
+			end
+		end,
+	})
+
+	self._theme:CreateButton(inspActions, {
+		text = "Copy Path",
+		size = UDim2Lib.new(0, 76, 1, 0),
+		layoutOrder = 3,
+		onClick = function()
+			local sel = self._explorer:GetSelected()
+			if sel then
+				self:CopyTextWithFallback(self._explorer:GetPath(sel), "Instance path")
+			end
+		end,
+	})
+
+	local inspScroll = self._theme:CreateScrollingFrame(inspPanel, {
+		name = "InspectorScroll",
+		size = UDim2Lib.new(1, 0, 1, -60),
+		position = UDim2Lib.new(0, 0, 0, 60),
+	})
+	self._theme:AddListLayout(inspScroll, 4, false)
+	self._explorerInspScroll = inspScroll
+
+	return container
+end
+
+function UIController:_clearChildren(parent: any)
+	for _, c in ipairs(parent:GetChildren()) do
+		if not c:IsA("UIListLayout") and not c:IsA("UIPadding") and not c:IsA("UICorner") and not c:IsA("UIStroke") then
+			c:Destroy()
+		end
+	end
+end
+
+function UIController:_renderExplorerTree()
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local EnumLib = self._compat:GetEnum()
+	self:_clearChildren(self._explorerTreeScroll)
+
+	local rows = self._explorer:GetVisibleRows(350)
+	local selected = self._explorer:GetSelected()
+
+	for idx, row in ipairs(rows) do
+		local isSel = (row.instance == selected)
+		local rowFrame = self._theme:CreateFrame(self._explorerTreeScroll, {
+			name = "TreeRow_" .. idx,
+			size = UDim2Lib.new(1, 0, 0, 24),
+			colorKey = if isSel then "accent" else "surface",
+			corner = 4,
+			layoutOrder = idx,
+		})
+		if not isSel then
+			rowFrame.BackgroundTransparency = if (idx % 2 == 0) then 0.5 else 1
+		end
+
+		local indentPx = row.depth * 14
+		if row.hasChildren then
+			self._theme:CreateButton(rowFrame, {
+				text = if row.isExpanded then "v" else ">",
+				size = UDim2Lib.new(0, 18, 0, 20),
+				position = UDim2Lib.new(0, indentPx, 0, 2),
+				textSize = 11,
+				stroke = false,
+				onClick = function()
+					self._explorer:ToggleExpand(row.instance)
+				end,
+			})
+		end
+
+		local tag = if row.isScript then "[S] " else ""
+		local selectBtn = self._theme:CreateButton(rowFrame, {
+			text = string.format("%s%s  (%s)", tag, row.name, row.className),
+			size = UDim2Lib.new(1, -(indentPx + 22), 1, 0),
+			position = UDim2Lib.new(0, indentPx + 22, 0, 0),
+			colorKey = if isSel then "accent" else "surface",
+			textColorKey = "text",
+			textSize = 12,
+			stroke = false,
+			onClick = function()
+				self._explorer:Select(row.instance)
+			end,
+		})
+		selectBtn.BackgroundTransparency = 1
+		selectBtn.TextXAlignment = EnumLib.TextXAlignment.Left
+	end
+end
+
+function UIController:_renderExplorerInspector(inst: any?)
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	self:_clearChildren(self._explorerInspScroll)
+	if not inst then
+		self._inspHeader.Text = "Select an Instance in the tree"
+		return
+	end
+	self._inspHeader.Text = self._explorer:GetPath(inst)
+
+	local order = 1
+	self._theme:CreateLabel(self._explorerInspScroll, {
+		text = "PROPERTIES",
+		size = UDim2Lib.new(1, 0, 0, 18),
+		textSize = 11,
+		colorKey = "textMuted",
+		layoutOrder = order,
+	})
+	order += 1
+
+	for _, prop in ipairs(self._explorer:GetProperties(inst)) do
+		local row = self._theme:CreateFrame(self._explorerInspScroll, {
+			size = UDim2Lib.new(1, 0, 0, 24),
+			colorKey = "elevated",
+			corner = 4,
+			layoutOrder = order,
+		})
+		order += 1
+		self._theme:AddPadding(row, 6, 2)
+		self._theme:CreateLabel(row, {
+			text = prop.name,
+			size = UDim2Lib.new(0.42, 0, 1, 0),
+			textSize = 12,
+			colorKey = "textMuted",
+		})
+		if prop.editable then
+			local box = self._theme:CreateTextBox(row, {
+				text = prop.valueText,
+				size = UDim2Lib.new(0.58, 0, 1, 0),
+				position = UDim2Lib.new(0.42, 0, 0, 0),
+				textSize = 12,
+			})
+			self:_trackConn(box.FocusLost:Connect(function(enterPressed: boolean)
+				if enterPressed then
+					local ok, err = self._explorer:SetProperty(inst, prop.name, box.Text)
+					self:ShowToast(if ok then ("Updated " .. prop.name) else tostring(err))
+				end
+			end))
+		else
+			self._theme:CreateLabel(row, {
+				text = prop.valueText,
+				size = UDim2Lib.new(0.58, 0, 1, 0),
+				position = UDim2Lib.new(0.42, 0, 0, 0),
+				textSize = 12,
+			})
+		end
+	end
+
+	local attrs = self._explorer:GetAttributes(inst)
+	if #attrs > 0 then
+		self._theme:CreateLabel(self._explorerInspScroll, {
+			text = "ATTRIBUTES",
+			size = UDim2Lib.new(1, 0, 0, 18),
+			textSize = 11,
+			colorKey = "textMuted",
+			layoutOrder = order,
+		})
+		order += 1
+		for _, attr in ipairs(attrs) do
+			local row = self._theme:CreateFrame(self._explorerInspScroll, {
+				size = UDim2Lib.new(1, 0, 0, 24),
+				colorKey = "elevated",
+				corner = 4,
+				layoutOrder = order,
+			})
+			order += 1
+			self._theme:AddPadding(row, 6, 2)
+			self._theme:CreateLabel(row, {
+				text = attr.key,
+				size = UDim2Lib.new(0.42, 0, 1, 0),
+				textSize = 12,
+				colorKey = "accent",
+			})
+			self._theme:CreateLabel(row, {
+				text = attr.valueText,
+				size = UDim2Lib.new(0.58, 0, 1, 0),
+				position = UDim2Lib.new(0.42, 0, 0, 0),
+				textSize = 12,
+			})
+		end
+	end
+end
+
+-- ==================== TAB 2: AI CHAT ====================
+function UIController:_buildChatTab(parent: any): any
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local p = self._profile.padding
+	local container = self._theme:CreateFrame(parent, { name = "ChatPage", colorKey = "bg" })
+	self._theme:AddPadding(container, p, p)
+
+	local topBar = self._theme:CreateFrame(container, {
+		name = "ChatControls",
+		size = UDim2Lib.new(1, 0, 0, 30),
+		colorKey = "bg",
+	})
+	self._theme:AddListLayout(topBar, 6, true)
+
+	self._theme:CreateButton(topBar, {
+		text = "Analyze Place",
+		size = UDim2Lib.new(0, 102, 1, 0),
+		colorKey = "accent",
+		layoutOrder = 1,
+		onClick = function()
+			self:_runAsyncAction("Analyzing Place...", function()
+				local _, stats = self._codeGen:AnalyzePlace()
+				if stats then
+					self:ShowToast(string.format("Analyzed %d nodes (%d scripts)", stats.includedNodes, stats.scriptsIncluded))
+				end
+			end)
+		end,
+	})
+
+	local ctxToggleBtn: any
+	ctxToggleBtn = self._theme:CreateButton(topBar, {
+		text = if self._attachPlaceInChat then "Place Context: ON" else "Place Context: OFF",
+		size = UDim2Lib.new(0, 126, 1, 0),
+		colorKey = if self._attachPlaceInChat then "success" else "elevated",
+		layoutOrder = 2,
+		onClick = function()
+			self._attachPlaceInChat = not self._attachPlaceInChat
+			ctxToggleBtn.Text = if self._attachPlaceInChat then "Place Context: ON" else "Place Context: OFF"
+			ctxToggleBtn.BackgroundColor3 = self._theme:Color(if self._attachPlaceInChat then "success" else "elevated")
+		end,
+	})
+
+	self._theme:CreateButton(topBar, {
+		text = "Regen",
+		size = UDim2Lib.new(0, 62, 1, 0),
+		layoutOrder = 3,
+		onClick = function()
+			self:_runAsyncAction("Regenerating...", function()
+				self._codeGen:RegenerateLastChat(self._attachPlaceInChat)
+			end)
+		end,
+	})
+
+	self._theme:CreateButton(topBar, {
+		text = "Clear",
+		size = UDim2Lib.new(0, 56, 1, 0),
+		colorKey = "danger",
+		layoutOrder = 4,
+		onClick = function()
+			self._history:ClearHistory()
+			self:ShowToast("Chat history cleared")
+		end,
+	})
+
+	self._chatSelectedLabel = self._theme:CreateLabel(container, {
+		text = "Selected Instance: none",
+		size = UDim2Lib.new(1, 0, 0, 18),
+		position = UDim2Lib.new(0, 0, 0, 34),
+		textSize = 11,
+		colorKey = "textMuted",
+	})
+
+	local feed = self._theme:CreateScrollingFrame(container, {
+		name = "ChatFeed",
+		size = UDim2Lib.new(1, 0, 1, -130),
+		position = UDim2Lib.new(0, 0, 0, 54),
+		colorKey = "surface",
+		transparency = 0,
+	})
+	self._theme:AddCorner(feed, 6)
+	self._theme:AddStroke(feed)
+	self._theme:AddPadding(feed, 8, 8)
+	self._theme:AddListLayout(feed, 8, false)
+	self._chatFeed = feed
+
+	local inputWrap = self._theme:CreateFrame(container, {
+		name = "ChatInputWrap",
+		size = UDim2Lib.new(1, 0, 0, 70),
+		position = UDim2Lib.new(0, 0, 1, -70),
+		colorKey = "bg",
+	})
+
+	local chatInput = self._theme:CreateTextBox(inputWrap, {
+		placeholder = "Ask Gemini about this Place or Luau scripting...",
+		size = UDim2Lib.new(1, -108, 1, 0),
+		multiLine = true,
+	})
+	self._chatInput = chatInput
+
+	local sendActions = self._theme:CreateFrame(inputWrap, {
+		size = UDim2Lib.new(0, 100, 1, 0),
+		position = UDim2Lib.new(1, -100, 0, 0),
+		colorKey = "bg",
+	})
+	self._theme:AddListLayout(sendActions, 6, false)
+
+	local attachEditorCode = false
+	local attachBtn: any
+	attachBtn = self._theme:CreateButton(sendActions, {
+		text = "+ Editor Code",
+		size = UDim2Lib.new(1, 0, 0, 28),
+		textSize = 11,
+		colorKey = "elevated",
+		layoutOrder = 1,
+		onClick = function()
+			attachEditorCode = not attachEditorCode
+			attachBtn.BackgroundColor3 = self._theme:Color(if attachEditorCode then "success" else "elevated")
+		end,
+	})
+
+	self._theme:CreateButton(sendActions, {
+		text = "Send",
+		size = UDim2Lib.new(1, 0, 0, 36),
+		colorKey = "accent",
+		layoutOrder = 2,
+		onClick = function()
+			local msg = chatInput.Text
+			if string.gsub(msg, "%s+", "") == "" then
+				return
+			end
+			chatInput.Text = ""
+			local snippet = if attachEditorCode then self._editor:GetText() else nil
+			local selInst = self._explorer:GetSelected()
+			self:_runAsyncAction("Gemini thinking...", function()
+				self._codeGen:AskChat(msg, {
+					attachPlaceContext = self._attachPlaceInChat,
+					focusedInstance = selInst,
+					codeSnippet = snippet,
+				})
+			end)
+		end,
+	})
+
+	return container
+end
+
+function UIController:_updateChatSelectedChip()
+	local sel = self._explorer:GetSelected()
+	self._chatSelectedLabel.Text = if sel
+		then ("Selected Instance attached: " .. self._explorer:GetPath(sel))
+		else "Selected Instance: none"
+end
+
+function UIController:_renderChatMessages()
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local EnumLib = self._compat:GetEnum()
+	self:_clearChildren(self._chatFeed)
+
+	local msgs = self._history:GetMessages()
+	if #msgs == 0 then
+		self._theme:CreateLabel(self._chatFeed, {
+			text = "Start a conversation or click 'Analyze Place' to inspect the game structure with Gemini.",
+			size = UDim2Lib.new(1, 0, 0, 40),
+			colorKey = "textMuted",
+			wrapped = true,
+		})
+		return
+	end
+
+	for idx, msg in ipairs(msgs) do
+		local isUser = (msg.role == "user")
+		local card = self._theme:CreateFrame(self._chatFeed, {
+			name = "Msg_" .. idx,
+			size = UDim2Lib.new(1, 0, 0, 0),
+			colorKey = if isUser then "userBubble" else "aiBubble",
+			corner = 6,
+			stroke = true,
+			layoutOrder = idx,
+		})
+		card.AutomaticSize = EnumLib.AutomaticSize.Y
+		self._theme:AddPadding(card, 8, 8)
+		self._theme:AddListLayout(card, 6, false)
+
+		local header = self._theme:CreateFrame(card, {
+			size = UDim2Lib.new(1, 0, 0, 20),
+			colorKey = if isUser then "userBubble" else "aiBubble",
+			layoutOrder = 1,
+		})
+		header.BackgroundTransparency = 1
+		local who = if isUser then "You" else ("Gemini (" .. tostring(msg.model or "AI") .. ")")
+		self._theme:CreateLabel(header, {
+			text = who .. (if msg.contextAttached then "  [+Context]" else ""),
+			size = UDim2Lib.new(0.75, 0, 1, 0),
+			textSize = 11,
+			font = EnumLib.Font.GothamBold,
+			colorKey = if msg.errorMessage then "danger" else (if isUser then "accent" else "success"),
+		})
+		self._theme:CreateButton(header, {
+			text = "Copy",
+			size = UDim2Lib.new(0, 48, 0, 18),
+			position = UDim2Lib.new(1, -48, 0, 1),
+			textSize = 10,
+			onClick = function()
+				self:CopyTextWithFallback(msg.content, "message")
+			end,
+		})
+
+		local bodyBox = self._theme:CreateFrame(card, {
+			size = UDim2Lib.new(1, 0, 0, 0),
+			layoutOrder = 2,
+		})
+		bodyBox.AutomaticSize = EnumLib.AutomaticSize.Y
+		bodyBox.BackgroundTransparency = 1
+		self._theme:AddListLayout(bodyBox, 6, false)
+
+		self._markdown:RenderInto(bodyBox, msg.content, {
+			textSize = self._profile.fontSize,
+			onCopy = function(code)
+				self:CopyTextWithFallback(code, "code block")
+			end,
+			onInsertToEditor = function(code)
+				self._editor:SetText(code, true)
+				self:SwitchTab("Editor")
+				self:ShowToast("Inserted code into Editor")
+			end,
+		})
+	end
+end
+
+-- ==================== TAB 3: SCRIPT EDITOR ====================
+function UIController:_buildEditorTab(parent: any): any
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local EnumLib = self._compat:GetEnum()
+	local p = self._profile.padding
+	local container = self._theme:CreateFrame(parent, { name = "EditorPage", colorKey = "bg" })
+	self._theme:AddPadding(container, p, p)
+
+	-- Toolbar row 1: file & AI actions
+	local bar = self._theme:CreateFrame(container, {
+		size = UDim2Lib.new(1, 0, 0, 30),
+		colorKey = "bg",
+	})
+	self._theme:AddListLayout(bar, 5, true)
+
+	local nameBox = self._theme:CreateTextBox(bar, {
+		text = self._editor:GetScriptName(),
+		placeholder = "script.luau",
+		size = UDim2Lib.new(0, if self._profile.isMobile then 90 else 130, 1, 0),
+		layoutOrder = 1,
+	})
+	self:_trackConn(nameBox.FocusLost:Connect(function()
+		self._editor:SetScriptName(nameBox.Text)
+	end))
+
+	local function addToolBtn(txt: string, w: number, colorKey: string, order: number, cb: () -> ())
+		self._theme:CreateButton(bar, {
+			text = txt,
+			size = UDim2Lib.new(0, w, 1, 0),
+			colorKey = colorKey,
+			textSize = 11,
+			layoutOrder = order,
+			onClick = cb,
+		})
+	end
+
+	addToolBtn("Save", 44, "elevated", 2, function()
+		self._editor:SetScriptName(nameBox.Text)
+		local ok, pathOrErr = self._editor:Save(nameBox.Text)
+		self:ShowToast(if ok then ("Saved: " .. pathOrErr) else pathOrErr)
+	end)
+	addToolBtn("Load", 44, "elevated", 3, function()
+		local saved = self._editor:ListSaved()
+		if #saved == 0 then
+			self:ShowToast("No saved scripts yet")
+			return
+		end
+		local listText = {}
+		for _, entry in ipairs(saved) do
+			table.insert(listText, entry.name)
+		end
+		-- Load the first/matching script or show list modal if multiple
+		local target = nameBox.Text
+		local foundMatch = false
+		for _, entry in ipairs(saved) do
+			if entry.name == target or entry.name == (target .. ".luau") then
+				foundMatch = true
+				break
+			end
+		end
+		if foundMatch then
+			local ok, err = self._editor:Load(target)
+			self:ShowToast(if ok then ("Loaded: " .. target) else tostring(err))
+		else
+			self:_showSavedScriptsModal(saved, nameBox)
+		end
+	end)
+	addToolBtn("Undo", 44, "elevated", 4, function()
+		if self._editor:Undo() then
+			self:ShowToast("Undone")
+		else
+			self:ShowToast("Nothing to undo")
+		end
+	end)
+	addToolBtn("Copy", 44, "elevated", 5, function()
+		self:CopyTextWithFallback(self._editor:GetText(), "script")
+	end)
+	addToolBtn("Find", 44, "elevated", 6, function()
+		self._findVisible = not self._findVisible
+		self._findBar.Visible = self._findVisible
+	end)
+	addToolBtn("Ask AI", 54, "accent", 7, function()
+		local sel = self._editor:GetSelectedOrContextFragment()
+		self:_runAsyncAction("Asking AI about selection...", function()
+			local res = self._codeGen:ExplainCode(sel.fragment, self._editor:GetText())
+			self:_showAiEditorResult(if sel.isSelection then "Ask AI (Selection)" else "Ask AI (Context)", res)
+		end)
+	end)
+	addToolBtn("Fix", 38, "elevated", 8, function()
+		self:_runAsyncAction("Fixing script with Gemini...", function()
+			local res = self._codeGen:FixScript(self._editor:GetText())
+			self:_showAiEditorResult("AI Fix Suggestion", res)
+		end)
+	end)
+	addToolBtn("Opt", 38, "elevated", 9, function()
+		self:_runAsyncAction("Optimizing script...", function()
+			local res = self._codeGen:OptimizeScript(self._editor:GetText())
+			self:_showAiEditorResult("AI Optimization", res)
+		end)
+	end)
+	addToolBtn("Run", 40, "warning", 10, function()
+		local execFn = function()
+			local res = self._editor:ExecuteManual(true)
+			local lines = table.clone(res.output)
+			if res.error then
+				table.insert(lines, "[ERROR] " .. res.error)
+			elseif #lines == 0 then
+				table.insert(lines, "[Executed cleanly with no print output]")
+			end
+			self._editorOutput.Text = table.concat(lines, "\n")
+			self:ShowToast(if res.ok then "Script executed" else "Execution error")
+		end
+		if self._settings:Get("confirmBeforeRun") then
+			local okSyn, synErr = self._editor:CheckSyntax()
+			local warnMsg = if okSyn
+				then "Syntax check passed. Execute current script in client context?"
+				else ("Syntax warning: " .. tostring(synErr) .. "\nProceed anyway?")
+			self:_confirmDialog("Confirm Script Execution", warnMsg, execFn)
+		else
+			execFn()
+		end
+	end)
+
+	-- Collapsible Find/Replace Bar
+	local findBar = self._theme:CreateFrame(container, {
+		name = "FindReplaceBar",
+		size = UDim2Lib.new(1, 0, 0, 30),
+		position = UDim2Lib.new(0, 0, 0, 34),
+		colorKey = "surface",
+		corner = 5,
+		stroke = true,
+	})
+	findBar.Visible = false
+	self._findBar = findBar
+	self._theme:AddListLayout(findBar, 4, true)
+	self._theme:AddPadding(findBar, 4, 2)
+
+	local findBox = self._theme:CreateTextBox(findBar, {
+		placeholder = "Find...",
+		size = UDim2Lib.new(0.28, 0, 1, 0),
+		layoutOrder = 1,
+	})
+	local replaceBox = self._theme:CreateTextBox(findBar, {
+		placeholder = "Replace...",
+		size = UDim2Lib.new(0.28, 0, 1, 0),
+		layoutOrder = 2,
+	})
+	local matchLabel = self._theme:CreateLabel(findBar, {
+		text = "0/0",
+		size = UDim2Lib.new(0, 44, 1, 0),
+		textSize = 11,
+		colorKey = "textMuted",
+		alignX = EnumLib.TextXAlignment.Center,
+		layoutOrder = 3,
+	})
+
+	local function refreshFind()
+		self._findQuery = findBox.Text
+		self._findMatches = self._editor:FindMatches(self._findQuery, self._findCaseSensitive)
+		self._findIndex = if #self._findMatches > 0 then 1 else 0
+		matchLabel.Text = string.format("%d/%d", self._findIndex, #self._findMatches)
+	end
+	self:_trackConn(findBox:GetPropertyChangedSignal("Text"):Connect(refreshFind))
+
+	self._theme:CreateButton(findBar, {
+		text = "Next",
+		size = UDim2Lib.new(0, 46, 1, 0),
+		layoutOrder = 4,
+		onClick = function()
+			if #self._findMatches == 0 then
+				refreshFind()
+				return
+			end
+			self._findIndex = (self._findIndex % #self._findMatches) + 1
+			matchLabel.Text = string.format("%d/%d", self._findIndex, #self._findMatches)
+		end,
+	})
+	self._theme:CreateButton(findBar, {
+		text = "Repl",
+		size = UDim2Lib.new(0, 46, 1, 0),
+		layoutOrder = 5,
+		onClick = function()
+			if self._findIndex >= 1 and self._findMatches[self._findIndex] then
+				self._editor:ReplaceMatch(self._findMatches[self._findIndex], replaceBox.Text)
+				refreshFind()
+			end
+		end,
+	})
+	self._theme:CreateButton(findBar, {
+		text = "All",
+		size = UDim2Lib.new(0, 38, 1, 0),
+		layoutOrder = 6,
+		onClick = function()
+			local count = self._editor:ReplaceAll(findBox.Text, replaceBox.Text, self._findCaseSensitive)
+			self:ShowToast(string.format("Replaced %d occurrences", count))
+			refreshFind()
+		end,
+	})
+
+	-- Code Editor Canvas (Line Numbers + Highlighted Label + Transparent Input TextBox)
+	local editorBox = self._theme:CreateScrollingFrame(container, {
+		name = "EditorCanvas",
+		size = UDim2Lib.new(1, 0, 1, -138),
+		position = UDim2Lib.new(0, 0, 0, 68),
+		colorKey = "codeBg",
+		transparency = 0,
+	})
+	self._theme:AddCorner(editorBox, 6)
+	self._theme:AddStroke(editorBox)
+
+	local lineNumLbl = self._theme:CreateLabel(editorBox, {
+		name = "LineNumbers",
+		text = "1",
+		size = UDim2Lib.new(0, 36, 1, 0),
+		textSize = self._profile.codeFontSize,
+		font = EnumLib.Font.Code,
+		colorKey = "textDim",
+		alignX = EnumLib.TextXAlignment.Right,
+		alignY = EnumLib.TextYAlignment.Top,
+	})
+	self._theme:AddPadding(lineNumLbl, 4, 6)
+	lineNumLbl.AutomaticSize = EnumLib.AutomaticSize.Y
+	self._editorLineNumbers = lineNumLbl
+
+	local highlightLbl = self._theme:CreateLabel(editorBox, {
+		name = "HighlightOverlay",
+		text = "",
+		size = UDim2Lib.new(1, -44, 1, 0),
+		position = UDim2Lib.new(0, 42, 0, 0),
+		textSize = self._profile.codeFontSize,
+		font = EnumLib.Font.Code,
+		wrapped = false,
+		richText = true,
+		alignY = EnumLib.TextYAlignment.Top,
+	})
+	self._theme:AddPadding(highlightLbl, 6, 6)
+	highlightLbl.AutomaticSize = EnumLib.AutomaticSize.Y
+	self._editorHighlight = highlightLbl
+
+	local codeInput = self._theme:CreateTextBox(editorBox, {
+		name = "CodeInput",
+		text = self._editor:GetText(),
+		size = UDim2Lib.new(1, -44, 1, 0),
+		position = UDim2Lib.new(0, 42, 0, 0),
+		textSize = self._profile.codeFontSize,
+		font = EnumLib.Font.Code,
+		multiLine = true,
+		wrapped = false,
+	})
+	-- Remove default padding/stroke from CreateTextBox so highlightLbl and codeInput align 1:1
+	for _, child in ipairs(codeInput:GetChildren()) do
+		if child:IsA("UIPadding") or child:IsA("UIStroke") or child:IsA("UICorner") then
+			child:Destroy()
+		end
+	end
+	self._theme:AddPadding(codeInput, 6, 6)
+	codeInput.BackgroundTransparency = 1
+	codeInput.TextTransparency = 0.96
+	codeInput.AutomaticSize = EnumLib.AutomaticSize.Y
+	self._editorInput = codeInput
+
+	self:_trackConn(codeInput:GetPropertyChangedSignal("Text"):Connect(function()
+		self._editor:SetText(codeInput.Text, true)
+	end))
+	self:_trackConn(codeInput:GetPropertyChangedSignal("CursorPosition"):Connect(function()
+		local focused = false
+		pcall(function()
+			focused = codeInput:IsFocused()
+		end)
+		self._editor:UpdateSelection(codeInput.CursorPosition, codeInput.SelectionStart, focused)
+	end))
+	self:_trackConn(codeInput:GetPropertyChangedSignal("SelectionStart"):Connect(function()
+		local focused = false
+		pcall(function()
+			focused = codeInput:IsFocused()
+		end)
+		self._editor:UpdateSelection(codeInput.CursorPosition, codeInput.SelectionStart, focused)
+	end))
+
+	-- Bottom AI Generate prompt + Output console
+	local bottomWrap = self._theme:CreateFrame(container, {
+		size = UDim2Lib.new(1, 0, 0, 66),
+		position = UDim2Lib.new(0, 0, 1, -66),
+		colorKey = "surface",
+		corner = 6,
+		stroke = true,
+	})
+	self._theme:AddPadding(bottomWrap, 6, 4)
+
+	local genPrompt = self._theme:CreateTextBox(bottomWrap, {
+		placeholder = "Describe Luau script to generate...",
+		size = UDim2Lib.new(1, -92, 0, 26),
+	})
+	self._theme:CreateButton(bottomWrap, {
+		text = "Generate",
+		size = UDim2Lib.new(0, 86, 0, 26),
+		position = UDim2Lib.new(1, -86, 0, 0),
+		colorKey = "accent",
+		onClick = function()
+			if string.gsub(genPrompt.Text, "%s+", "") == "" then
+				return
+			end
+			local desc = genPrompt.Text
+			self:_runAsyncAction("Generating Luau script...", function()
+				local res = self._codeGen:GenerateScript(desc, self._attachPlaceInChat)
+				self:_showAiEditorResult("Generated Script", res)
+			end)
+		end,
+	})
+
+	self._editorOutput = self._theme:CreateLabel(bottomWrap, {
+		text = "Output: ready (scripts never run automatically)",
+		size = UDim2Lib.new(1, 0, 0, 26),
+		position = UDim2Lib.new(0, 0, 0, 32),
+		textSize = 11,
+		font = EnumLib.Font.Code,
+		colorKey = "textMuted",
+		wrapped = true,
+	})
+
+	return container
+end
+
+function UIController:_syncEditorVisuals(text: string)
+	if self._editorInput and self._editorInput.Text ~= text then
+		self._editorInput.Text = text
+	end
+	local nums = self._editor.GenerateLineNumbers(text)
+	if self._editorLineNumbers then
+		self._editorLineNumbers.Text = nums
+	end
+	if self._editorHighlight then
+		self._editorHighlight.Text = self._editor.HighlightLuau(text)
+	end
+end
+
+function UIController:_showSavedScriptsModal(savedList: { any }, nameBox: any)
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local EnumLib = self._compat:GetEnum()
+	local modal = self._theme:CreateFrame(self._window, {
+		name = "SavedScriptsModal",
+		size = UDim2Lib.new(0.76, 0, 0.68, 0),
+		position = UDim2Lib.new(0.12, 0, 0.16, 0),
+		colorKey = "surface",
+		corner = 8,
+		stroke = true,
+	})
+	modal.ZIndex = 55
+	self._theme:AddPadding(modal, 10, 10)
+	self._theme:CreateLabel(modal, {
+		text = "Saved Scripts",
+		size = UDim2Lib.new(0.75, 0, 0, 24),
+		font = EnumLib.Font.GothamBold,
+	})
+	self._theme:CreateButton(modal, {
+		text = "Close",
+		size = UDim2Lib.new(0, 60, 0, 24),
+		position = UDim2Lib.new(1, -60, 0, 0),
+		colorKey = "danger",
+		onClick = function()
+			modal:Destroy()
+		end,
+	})
+
+	local listScroll = self._theme:CreateScrollingFrame(modal, {
+		size = UDim2Lib.new(1, 0, 1, -32),
+		position = UDim2Lib.new(0, 0, 0, 32),
+	})
+	self._theme:AddListLayout(listScroll, 4, false)
+
+	for idx, entry in ipairs(savedList) do
+		local row = self._theme:CreateFrame(listScroll, {
+			size = UDim2Lib.new(1, 0, 0, 28),
+			colorKey = "elevated",
+			corner = 4,
+			layoutOrder = idx,
+		})
+		self._theme:AddPadding(row, 6, 2)
+		self._theme:CreateLabel(row, {
+			text = entry.name,
+			size = UDim2Lib.new(1, -66, 1, 0),
+			textSize = 12,
+		})
+		self._theme:CreateButton(row, {
+			text = "Open",
+			size = UDim2Lib.new(0, 58, 0, 22),
+			position = UDim2Lib.new(1, -58, 0, 1),
+			colorKey = "accent",
+			textSize = 11,
+			onClick = function()
+				local ok, err = self._editor:Load(entry.name)
+				if ok then
+					nameBox.Text = entry.name
+					self:ShowToast("Loaded " .. entry.name)
+				else
+					self:ShowToast(tostring(err))
+				end
+				modal:Destroy()
+			end,
+		})
+	end
+end
+
+function UIController:_showAiEditorResult(title: string, res: any)
+	if not res or not res.ok or not res.text then
+		local errStr = tostring((res and res.error) or "AI request failed")
+		self._editorOutput.Text = "Error: " .. errStr
+		self:ShowToast(errStr)
+		return
+	end
+	local blocks = self._codeGen.ExtractCodeBlocks(res.text)
+	if #blocks > 0 then
+		-- Also record in chat history so user can inspect full explanation and edit/apply
+		self._history:AddMessage("model", string.format("**[%s]**\n\n%s", title, res.text), { model = res.model })
+		self:SwitchTab("AI Chat")
+		self:ShowToast("AI response ready — click 'To Editor' on code block to apply")
+	else
+		self:_showModalText(title, res.text)
+	end
+end
+
+-- ==================== TAB 4: SETTINGS ====================
+function UIController:_buildSettingsTab(parent: any): any
+	local UDim2Lib = self._compat:GetGlobal("UDim2")
+	local EnumLib = self._compat:GetEnum()
+	local scroll = self._theme:CreateScrollingFrame(parent, {
+		name = "SettingsPage",
+		colorKey = "bg",
+		transparency = 0,
+	})
+	self._theme:AddPadding(scroll, 12, 12)
+	self._theme:AddListLayout(scroll, 8, false)
+
+	local order = 1
+	self._theme:CreateLabel(scroll, {
+		text = "Google Gemini Configuration",
+		size = UDim2Lib.new(1, 0, 0, 22),
+		font = EnumLib.Font.GothamBold,
+		textSize = 15,
+		layoutOrder = order,
+	})
+	order += 1
+
+	-- API Key input
+	local keyRow = self._theme:CreateFrame(scroll, {
+		size = UDim2Lib.new(1, 0, 0, 32),
+		colorKey = "bg",
+		layoutOrder = order,
+	})
+	order += 1
+	local keyBox = self._theme:CreateTextBox(keyRow, {
+		placeholder = "Paste Gemini API Key (stored locally only if FS available)",
+		text = "",
+		size = UDim2Lib.new(1, -168, 1, 0),
+	})
+	self._theme:CreateButton(keyRow, {
+		text = "Save Key",
+		size = UDim2Lib.new(0, 80, 1, 0),
+		position = UDim2Lib.new(1, -164, 0, 0),
+		colorKey = "accent",
+		onClick = function()
+			if keyBox.Text ~= "" then
+				self._settings:Set("apiKey", keyBox.Text)
+				keyBox.Text = ""
+				self._keyStatusLabel.Text = "Current key: " .. self._settings:GetMaskedApiKey()
+				self:ShowToast("API Key saved")
+			end
+		end,
+	})
+	self._theme:CreateButton(keyRow, {
+		text = "Clear Key",
+		size = UDim2Lib.new(0, 78, 1, 0),
+		position = UDim2Lib.new(1, -78, 0, 0),
+		colorKey = "danger",
+		onClick = function()
+			self._settings:Set("apiKey", "")
+			self._keyStatusLabel.Text = "Current key: " .. self._settings:GetMaskedApiKey()
+			self:ShowToast("API Key cleared")
+		end,
+	})
+
+	self._keyStatusLabel = self._theme:CreateLabel(scroll, {
+		text = "Current key: " .. self._settings:GetMaskedApiKey(),
+		size = UDim2Lib.new(1, 0, 0, 18),
+		textSize = 11,
+		colorKey = "textMuted",
+		layoutOrder = order,
+	})
+	order += 1
+
+	-- Model selector
+	self._theme:CreateLabel(scroll, {
+		text = "Model Selection",
+		size = UDim2Lib.new(1, 0, 0, 20),
+		font = EnumLib.Font.GothamBold,
+		layoutOrder = order,
+	})
+	order += 1
+
+	local modelBar = self._theme:CreateFrame(scroll, {
+		size = UDim2Lib.new(1, 0, 0, 30),
+		colorKey = "bg",
+		layoutOrder = order,
+	})
+	order += 1
+	self._theme:AddListLayout(modelBar, 6, true)
+
+	local customModelBox = self._theme:CreateTextBox(modelBar, {
+		text = self._settings:Get("model"),
+		placeholder = "gemini-2.5-flash",
+		size = UDim2Lib.new(0.45, 0, 1, 0),
+		layoutOrder = 1,
+	})
+	self._theme:CreateButton(modelBar, {
+		text = "Apply Model",
+		size = UDim2Lib.new(0, 90, 1, 0),
+		colorKey = "accent",
+		layoutOrder = 2,
+		onClick = function()
+			self._settings:Set("model", customModelBox.Text)
+			self:ShowToast("Model set to " .. self._settings:Get("model"))
+		end,
+	})
+	self._theme:CreateButton(modelBar, {
+		text = "Fetch Models",
+		size = UDim2Lib.new(0, 96, 1, 0),
+		layoutOrder = 3,
+		onClick = function()
+			self:_runAsyncAction("Fetching Gemini models...", function()
+				local ok, list, err = self._gemini:ListModels()
+				if ok then
+					self:ShowToast(string.format("Loaded %d models", #list))
+				else
+					self:ShowToast(tostring(err))
+				end
+			end)
+		end,
+	})
+
+	local presetRow = self._theme:CreateFrame(scroll, {
+		size = UDim2Lib.new(1, 0, 0, 28),
+		colorKey = "bg",
+		layoutOrder = order,
+	})
+	order += 1
+	self._theme:AddListLayout(presetRow, 6, true)
+	for i, modelName in ipairs(self._settings:GetAvailableModels()) do
+		if i > 4 then
+			break
+		end
+		self._theme:CreateButton(presetRow, {
+			text = modelName,
+			size = UDim2Lib.new(0, 148, 1, 0),
+			textSize = 11,
+			layoutOrder = i,
+			onClick = function()
+				customModelBox.Text = modelName
+				self._settings:Set("model", modelName)
+				self:ShowToast("Model: " .. modelName)
+			end,
+		})
+	end
+
+	-- Numeric parameters
+	local function addNumericSetting(label: string, key: string)
+		local row = self._theme:CreateFrame(scroll, {
+			size = UDim2Lib.new(1, 0, 0, 28),
+			colorKey = "surface",
+			corner = 4,
+			layoutOrder = order,
+		})
+		order += 1
+		self._theme:AddPadding(row, 8, 2)
+		self._theme:CreateLabel(row, {
+			text = label,
+			size = UDim2Lib.new(0.65, 0, 1, 0),
+		})
+		local box = self._theme:CreateTextBox(row, {
+			text = tostring(self._settings:Get(key)),
+			size = UDim2Lib.new(0.35, 0, 1, 0),
+			position = UDim2Lib.new(0.65, 0, 0, 0),
+		})
+		self:_trackConn(box.FocusLost:Connect(function()
+			local num = tonumber(box.Text)
+			if num then
+				self._settings:Set(key, num)
+			end
+			box.Text = tostring(self._settings:Get(key))
+		end))
+	end
+
+	addNumericSetting("Temperature (0.0 - 2.0)", "temperature")
+	addNumericSetting("Max Output Tokens (256 - 32768)", "maxOutputTokens")
+	addNumericSetting("Max Context Budget (chars)", "maxContextChars")
+	addNumericSetting("Max Tree Depth", "maxTreeDepth")
+
+	-- Diagnostics
+	self._theme:CreateLabel(scroll, {
+		text = "Executor Compatibility Diagnostics",
+		size = UDim2Lib.new(1, 0, 0, 22),
+		font = EnumLib.Font.GothamBold,
+		layoutOrder = order,
+	})
+	order += 1
+
+	local diagBox = self._theme:CreateFrame(scroll, {
+		size = UDim2Lib.new(1, 0, 0, 0),
+		colorKey = "codeBg",
+		corner = 6,
+		stroke = true,
+		layoutOrder = order,
+	})
+	diagBox.AutomaticSize = EnumLib.AutomaticSize.Y
+	self._theme:AddPadding(diagBox, 8, 8)
+	local diagLbl = self._theme:CreateLabel(diagBox, {
+		text = self._compat:GetCapabilitiesSummary() .. "\nGUI Mount: " .. tostring(self._mountMethod),
+		size = UDim2Lib.new(1, 0, 0, 0),
+		textSize = 12,
+		font = EnumLib.Font.Code,
+		wrapped = true,
+	})
+	diagLbl.AutomaticSize = EnumLib.AutomaticSize.Y
+
+	return scroll
+end
+
+function UIController:_runAsyncAction(statusText: string, fn: () -> ())
+	if self._busy then
+		self:ShowToast("Another AI request is already running...")
+		return
+	end
+	self._busy = true
+	self:ShowToast(statusText)
+	self._compat:Spawn(function()
+		local ok: boolean, err: any = pcall(fn)
+		self._busy = false
+		if not ok then
+			self:ShowToast("Error: " .. tostring(err))
+		end
+	end)
+end
+
+function UIController:Destroy()
+	for _, unsub in ipairs(self._unsubs) do
+		pcall(unsub)
+	end
+	table.clear(self._unsubs)
+
+	for _, conn in ipairs(self._conns) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(self._conns)
+
+	pcall(function()
+		self._explorer:Destroy()
+	end)
+
+	if self._screenGui then
+		pcall(function()
+			self._screenGui:Destroy()
+		end)
+		self._screenGui = nil
+	end
+end
+
+return UIController
